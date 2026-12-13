@@ -2,6 +2,8 @@
 
 A MySQL client for Lerta, which speaks MySQL's protocol itself, over std:net, so it needs no client library on the system.
 
+A package takes it as a dependency in its `package.llit`: `dependencies: { 'mysql': 'github.com/lerta-lang/mysql@0.1.0' }`.
+
 ```lerta
 import MySQL from 'mysql'
 
@@ -46,3 +48,7 @@ MYSQL_TEST_PORT=3307 lerta test tests
 ```
 
 Without `MYSQL_TEST_PORT`, those tests do not run.
+
+## License
+
+MIT or Apache-2.0, at your option: [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE).
