@@ -39,6 +39,9 @@ new_table := (db: MySQL, columns: String) ->
   await db.execute("CREATE TABLE #{name} (#{columns})")
   name
 
+count := (db: MySQL, table: String) ->
+  (await db.query("SELECT COUNT(*) AS n FROM #{table}"))[0].int('n')
+
 if PORT != nil
   describe 'connect', ->
     test 'authenticates by caching_sha2_password', ->
@@ -444,6 +447,21 @@ if PORT != nil
         assert error.code == 1062
       assert await db.execute_for_id("UPDATE #{table} SET id = LAST_INSERT_ID(id + 4)") == 9
 
+    test 'throws for an id beyond the greatest Int or negative, after the statement has run', ->
+      db := await connect()
+      table := await new_table(db, 'id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY')
+      assert await db.execute_for_id("INSERT INTO #{table} VALUES (#{INT_MAX})") == INT_MAX
+      unfit := CastError('the id is negative or too large for an Int')
+      insert := "INSERT INTO #{table} () VALUES ()"
+      await assert_rejects(unfit, db.execute_for_id(insert))
+      assert await db.execute(insert) == 1
+      assert await count(db, table) == 3
+      await assert_rejects(unfit, db.transaction((tx) -> await tx.execute_for_id(insert)))
+      assert await count(db, table) == 3
+      signed := await new_table(db, 'id BIGINT AUTO_INCREMENT PRIMARY KEY')
+      await assert_rejects(unfit, db.execute_for_id("INSERT INTO #{signed} VALUES (-7)"))
+      assert await count(db, signed) == 1
+
     test 'by a handle only while its transaction is the innermost open', ->
       db := await connect()
       table := await new_table(db, 'id INT AUTO_INCREMENT PRIMARY KEY')
@@ -463,9 +481,6 @@ if PORT != nil
       await assert_rejects(ValueError('the transaction has ended'), ended!.execute_for_id(insert))
 
   describe 'transaction', ->
-    count := (db: MySQL, table: String) ->
-      (await db.query("SELECT COUNT(*) AS n FROM #{table}"))[0].int('n')
-
     test 'commits once the body ends', ->
       db := await connect()
       table := await new_table(db, 'id INT')

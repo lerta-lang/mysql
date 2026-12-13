@@ -48,10 +48,11 @@ export class MySQL
   ## its C API does: the first that an AUTO_INCREMENT column made for its rows, or else the last
   ## that the statement stored in such a column itself, or that of the row that ON DUPLICATE KEY
   ## UPDATE changed, or what LAST_INSERT_ID(expr) set, or 0. It is that of this statement,
-  ## whichever others wait on the connection.
+  ## whichever others wait on the connection. An id that is negative or beyond the greatest
+  ## Int, which the server tells alike, throws a CastError after the statement has run.
   execute_for_id := (sql: String, parameters: Value[] = []): Promise<Int> ->
     @check_no_transaction()
-    (await @outcome_of(sql, parameters)).last_insert_id
+    await @id_of(sql, parameters)
 
   ## Runs one statement with its parameters by place, for `?`, and gives the rows that it gives.
   ## Columns of one name, as `a.id` and `b.id` of a join, throw: `AS` names them apart. While a
@@ -117,6 +118,12 @@ export class MySQL
         when Outcome then result
         when Result then { affected: 0, last_insert_id: 0 }
 
+    # The server sends the id unsigned, so one read as negative is beyond an Int or was negative.
+    id_of := (sql: String, parameters: Value[]) ->
+      id := (await @outcome_of(sql, parameters)).last_insert_id
+      throw CastError('the id is negative or too large for an Int') if id < 0
+      id
+
     rows_of := (sql: String, parameters: Value[]): Promise<Row[]> ->
       result := await @open_connection().run(sql, parameters)
       case result
@@ -148,7 +155,7 @@ export class Transaction
   ## As `MySQL.execute_for_id`, in the transaction.
   execute_for_id := (sql: String, parameters: Value[] = []): Promise<Int> ->
     @check()
-    (await @database.outcome_of(sql, parameters)).last_insert_id
+    await @database.id_of(sql, parameters)
 
   ## As `MySQL.query`, in the transaction.
   query := (sql: String, parameters: Value[] = []): Promise<Row[]> ->
