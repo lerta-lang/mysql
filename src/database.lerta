@@ -8,11 +8,8 @@ export class MySQL
   args
     private connection: Connection
 
-  private
-    var last_id = 0
-
-    # The innermost transaction open, whose handle alone runs statements meanwhile.
-    var current: Transaction?
+  # The innermost transaction open, whose handle alone runs statements meanwhile.
+  private var current: Transaction?
 
   ## Connects to the server as the user, to the database if it is given. With `tls`, the
   ## connection goes over TLS once the server has said that it takes it, which verifies the
@@ -45,7 +42,16 @@ export class MySQL
   ## it changed. While a transaction is open, it throws: its handle runs them.
   execute := (sql: String, parameters: Value[] = []): Promise<Int> ->
     @check_no_transaction()
-    await @affected_by(sql, parameters)
+    (await @outcome_of(sql, parameters)).affected
+
+  ## As `execute`, giving the id that the server tells of the statement, as mysql_insert_id() of
+  ## its C API does: the first that an AUTO_INCREMENT column made for its rows, or else the last
+  ## that the statement stored in such a column itself, or that of the row that ON DUPLICATE KEY
+  ## UPDATE changed, or what LAST_INSERT_ID(expr) set, or 0. It is that of this statement,
+  ## whichever others wait on the connection.
+  execute_for_id := (sql: String, parameters: Value[] = []): Promise<Int> ->
+    @check_no_transaction()
+    (await @outcome_of(sql, parameters)).last_insert_id
 
   ## Runs one statement with its parameters by place, for `?`, and gives the rows that it gives.
   ## Columns of one name, as `a.id` and `b.id` of a join, throw: `AS` names them apart. While a
@@ -53,12 +59,6 @@ export class MySQL
   query := (sql: String, parameters: Value[] = []): Promise<Row[]> ->
     @check_no_transaction()
     await @rows_of(sql, parameters)
-
-  ## The id that the last statement that `execute` ran gave an AUTO_INCREMENT column, or 0 if it
-  ## gave none.
-  last_insert_id := (): Int ->
-    @open_connection()
-    @last_id
 
   ## Runs the body in a transaction, given its handle, which runs the statements of the
   ## transaction, and commits it once the body ends, or rolls it back if the body or the commit
@@ -110,13 +110,12 @@ export class MySQL
 
     command := (sql: String) -> await @open_connection().command(sql)
 
-    affected_by := (sql: String, parameters: Value[] = []) ->
+    # What the statement changed, which is nothing for one that gives rows.
+    outcome_of := (sql: String, parameters: Value[]): Promise<Outcome> ->
       result := await @open_connection().run(sql, parameters)
       case result
-        when Outcome
-          @last_id = result.last_insert_id
-          result.affected
-        when Result then 0
+        when Outcome then result
+        when Result then { affected: 0, last_insert_id: 0 }
 
     rows_of := (sql: String, parameters: Value[]): Promise<Row[]> ->
       result := await @open_connection().run(sql, parameters)
@@ -144,17 +143,17 @@ export class Transaction
   ## As `MySQL.execute`, in the transaction.
   execute := (sql: String, parameters: Value[] = []): Promise<Int> ->
     @check()
-    await @database.affected_by(sql, parameters)
+    (await @database.outcome_of(sql, parameters)).affected
+
+  ## As `MySQL.execute_for_id`, in the transaction.
+  execute_for_id := (sql: String, parameters: Value[] = []): Promise<Int> ->
+    @check()
+    (await @database.outcome_of(sql, parameters)).last_insert_id
 
   ## As `MySQL.query`, in the transaction.
   query := (sql: String, parameters: Value[] = []): Promise<Row[]> ->
     @check()
     await @database.rows_of(sql, parameters)
-
-  ## As `MySQL.last_insert_id`.
-  last_insert_id := (): Int ->
-    @check()
-    @database.last_insert_id()
 
   ## As `MySQL.transaction`, inside this one.
   transaction := (body: (Transaction) -> Promise): Promise -> await @from_transaction(valued(body))

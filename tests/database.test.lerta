@@ -359,21 +359,12 @@ if PORT != nil
       await assert_rejects(ValueError('the connection is closed'), waiting)
 
   describe 'execute', ->
-    test 'gives the rows changed and the last id inserted', ->
+    test 'gives the rows changed', ->
       db := await connect()
       table := await new_table(db, 'id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(10)')
       assert await db.execute("INSERT INTO #{table} (name) VALUES (?), (?)", ['ann', 'bob']) == 2
-      assert db.last_insert_id() == 1
       assert await db.execute("INSERT INTO #{table} (name) VALUES (?)", ['cy']) == 1
-      assert db.last_insert_id() == 3
       assert await db.execute("UPDATE #{table} SET name = 'x' WHERE id > ?", [1]) == 2
-
-    test 'keeps the last id inserted through a query', ->
-      db := await connect()
-      table := await new_table(db, 'id INT AUTO_INCREMENT PRIMARY KEY')
-      await db.execute("INSERT INTO #{table} () VALUES ()")
-      await db.query("SELECT * FROM #{table}")
-      assert db.last_insert_id() == 1
 
     test 'gives 0 for a statement that gives rows', ->
       db := await connect()
@@ -389,6 +380,87 @@ if PORT != nil
       catch error: MySQLError
         assert error.code == 1062
         assert error.state == '23000'
+
+  describe 'execute_for_id', ->
+    test 'gives the id inserted, the first of several rows', ->
+      db := await connect()
+      table := await new_table(db, 'id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(10)')
+      assert await db.execute_for_id("INSERT INTO #{table} (name) VALUES (?)", ['ann']) == 1
+      assert
+        await db.execute_for_id("INSERT INTO #{table} (name) VALUES (?), (?)", ['bob', 'cy']) == 2
+      rows := await db.query("SELECT id FROM #{table} ORDER BY id")
+      assert [row.int('id') for row in rows] == [1, 2, 3]
+
+    test 'gives each of the statements waiting at once its own', ->
+      db := await connect()
+      table := await new_table(db, 'id INT AUTO_INCREMENT PRIMARY KEY')
+      ids := [db.execute_for_id("INSERT INTO #{table} () VALUES ()") for _ in 0..5]
+      assert [await id for id in ids] == [1, 2, 3, 4, 5]
+
+    test 'gives 0 for a statement that inserts no id', ->
+      db := await connect()
+      table := await new_table(db, 'id INT PRIMARY KEY')
+      assert await db.execute_for_id("INSERT INTO #{table} VALUES (7)") == 0
+      assert await db.execute_for_id("UPDATE #{table} SET id = 8") == 0
+      assert await db.execute_for_id('SELECT 1') == 0
+
+    test 'in a transaction', ->
+      db := await connect()
+      table := await new_table(db, 'id INT AUTO_INCREMENT PRIMARY KEY')
+      body := (tx: Transaction) ->
+        assert await tx.execute_for_id("INSERT INTO #{table} () VALUES ()") == 1
+        await assert_rejects(
+          ValueError('a transaction is open')
+          db.execute_for_id("INSERT INTO #{table} () VALUES ()")
+        )
+      await db.transaction(body)
+      assert await db.execute_for_id("INSERT INTO #{table} () VALUES ()") == 2
+
+    test 'gives an id that the statement stores itself', ->
+      db := await connect()
+      table := await new_table(db, 'id INT AUTO_INCREMENT PRIMARY KEY')
+      assert await db.execute_for_id("INSERT INTO #{table} VALUES (50)") == 50
+      assert await db.execute_for_id("INSERT INTO #{table} () VALUES ()") == 51
+      assert await db.execute_for_id("INSERT INTO #{table} VALUES (300), (200)") == 200
+
+    test 'gives the id of the row that ON DUPLICATE KEY UPDATE changed, 0 if it changed none', ->
+      db := await connect()
+      table :=
+        await new_table(db, 'id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(8) UNIQUE, n INT')
+      await db.execute("INSERT INTO #{table} VALUES (50, 'a', 1)")
+      upsert :=
+        "INSERT INTO #{table} (name, n) VALUES ('a', ?) ON DUPLICATE KEY UPDATE n = VALUES(n)"
+      assert await db.execute_for_id(upsert, [2]) == 50
+      assert await db.execute_for_id(upsert, [2]) == 0
+
+    test 'throws for a duplicate key', ->
+      db := await connect()
+      table := await new_table(db, 'id INT AUTO_INCREMENT PRIMARY KEY')
+      await db.execute_for_id("INSERT INTO #{table} VALUES (5)")
+      try
+        await db.execute_for_id("INSERT INTO #{table} VALUES (5)")
+        assert false
+      catch error: MySQLError
+        assert error.code == 1062
+      assert await db.execute_for_id("UPDATE #{table} SET id = LAST_INSERT_ID(id + 4)") == 9
+
+    test 'by a handle only while its transaction is the innermost open', ->
+      db := await connect()
+      table := await new_table(db, 'id INT AUTO_INCREMENT PRIMARY KEY')
+      insert := "INSERT INTO #{table} () VALUES ()"
+      var ended: Transaction?
+      outer := (tx: Transaction) ->
+        ended = tx
+        assert await tx.execute_for_id(insert) == 1
+        assert await tx.from_transaction((inside) -> await inside.execute_for_id(insert)) == 2
+        inner := (_inner: Transaction) ->
+          await assert_rejects(
+            ValueError('a transaction inside it is open')
+            tx.execute_for_id(insert)
+          )
+        await tx.transaction(inner)
+      await db.transaction(outer)
+      await assert_rejects(ValueError('the transaction has ended'), ended!.execute_for_id(insert))
 
   describe 'transaction', ->
     count := (db: MySQL, table: String) ->
@@ -474,7 +546,6 @@ if PORT != nil
       table := await new_table(db, 'id INT AUTO_INCREMENT PRIMARY KEY')
       outer := (tx: Transaction) ->
         await tx.execute("INSERT INTO #{table} () VALUES ()")
-        assert tx.last_insert_id() == 1
         await tx.transaction((inner) -> await inner.execute("INSERT INTO #{table} () VALUES ()"))
       await db.transaction(outer)
       assert await count(db, table) == 2
@@ -520,8 +591,8 @@ if PORT != nil
       closed := ValueError('the connection is closed')
       await assert_rejects(closed, db.query('SELECT 1'))
       await assert_rejects(closed, db.execute('SELECT 1'))
+      await assert_rejects(closed, db.execute_for_id('SELECT 1'))
       await assert_rejects(closed, db.transaction((_tx) -> pass))
-      assert_throws closed, -> db.last_insert_id()
 
     test 'rejects the statements still waiting', ->
       db := await connect()
