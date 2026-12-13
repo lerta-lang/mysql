@@ -19,6 +19,7 @@ db.close()
 | `db.query(sql, parameters = []): Promise<Row[]>` | Runs one statement and gives its rows. Columns of one name throw: name them apart with `AS`. |
 | `db.last_insert_id(): Int` | The AUTO_INCREMENT id that the last `execute` gave, or 0. |
 | `db.transaction(body: (Transaction) -> Promise): Promise` | Runs the body in a transaction, given its handle, which runs its statements: commits it once the body ends, or rolls it back if the body or the commit throws, and throws again. One inside another is a savepoint, which rolls back alone. While one is open, the database's own statements throw. |
+| `db.from_transaction<T>(body: (Transaction) -> Promise<T>): Promise<T>` | As `transaction`, giving what the body gives. |
 | `db.close(): void` | Closes the connection; the methods throw after it. |
 | `Value` | `(Int \| Float \| String \| Binary)?`, as below. |
 | `Row` | A row, whose columns `int`, `float`, `text`, `blob` and `value` read by name, and `names` lists. |
