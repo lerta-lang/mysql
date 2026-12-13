@@ -1,0 +1,162 @@
+# The database and its transactions.
+import closed_error, Connection, Options, Outcome, Result from './connection'
+import Row, Value from './row'
+import row_values from './values'
+
+## A connection to a MySQL server, as `MySQL.connect` gives one.
+export class MySQL
+  args
+    private connection: Connection
+
+  private
+    var last_id = 0
+
+    # The innermost transaction open, whose handle alone runs statements meanwhile.
+    var current: Transaction?
+
+  ## Connects to the server as the user, to the database if it is given. With `tls`, the
+  ## connection goes over TLS once the server has said that it takes it, which verifies the
+  ## server's certificate for the host as `connect_tls` of std:net does, against `trusted` if it is
+  ## given. Where caching_sha2_password asks for the password itself, it goes in the clear over
+  ## TLS; without TLS, encrypted with `server_public_key`, the server's RSA public key in PEM, or,
+  ## with `allow_public_key_retrieval`, with the key that the server sends, which an attacker on
+  ## the way could send in its place. Without any of these, the connection throws then. `trusted`
+  ## without `tls` throws, as the connection would go in the clear.
+  static connect := (
+    host: String
+    {
+      port = 3306
+      user: String
+      password = ''
+      database: String?
+      tls = false
+      trusted: String?
+      server_public_key: String?
+      allow_public_key_retrieval = false
+    }
+  ): Promise<MySQL> ->
+    throw ValueError('trusted goes only with tls') if trusted != nil and not tls
+    options := Options
+      host, port, user, password, database, tls, trusted, server_public_key,
+      allow_public_key_retrieval
+    MySQL(await Connection.open(options))
+
+  ## Runs one statement with its parameters by place, for `?`, and gives the number of rows that
+  ## it changed. While a transaction is open, it throws: its handle runs them.
+  execute := (sql: String, parameters: Value[] = []): Promise<Int> ->
+    @check_no_transaction()
+    await @affected_by(sql, parameters)
+
+  ## Runs one statement with its parameters by place, for `?`, and gives the rows that it gives.
+  ## Columns of one name, as `a.id` and `b.id` of a join, throw: `AS` names them apart. While a
+  ## transaction is open, it throws: its handle runs them.
+  query := (sql: String, parameters: Value[] = []): Promise<Row[]> ->
+    @check_no_transaction()
+    await @rows_of(sql, parameters)
+
+  ## The id that the last statement that `execute` ran gave an AUTO_INCREMENT column, or 0 if it
+  ## gave none.
+  last_insert_id := (): Int ->
+    @open_connection()
+    @last_id
+
+  ## Runs the body in a transaction, given its handle, which runs the statements of the
+  ## transaction, and commits it once the body ends, or rolls it back if the body or the commit
+  ## throws, throwing again. While one is open, another throws, as the database's statements do:
+  ## one inside it is the handle's.
+  transaction := (body: (Transaction) -> Promise): Promise ->
+    @check_no_transaction()
+    await @run_transaction(body, nil)
+
+  ## Closes the connection, after which its methods throw. Closing it again does nothing.
+  close := (): void -> @connection.close()
+
+  private
+    check_no_transaction := (): void -> throw ValueError('a transaction is open') if @current
+
+    open_connection := ->
+      throw closed_error() if @connection.is_closed()
+      @connection
+
+    # SAVEPOINT inside a transaction, which ROLLBACK TO undoes alone.
+    run_transaction := (body: (Transaction) -> Promise, outer: Transaction?) ->
+      depth := outer then outer.depth + 1 else 0
+      savepoint := "lerta_mysql_#{depth}"
+
+      # Open before its first await, so that what is called meanwhile throws rather than runs in it.
+      transaction := Transaction(depth, database: @)
+      @current = transaction
+      try
+        await @command(depth == 0 then 'START TRANSACTION' else "SAVEPOINT #{savepoint}")
+        await body(transaction)
+        await @command(depth == 0 then 'COMMIT' else "RELEASE SAVEPOINT #{savepoint}")
+      catch error: Error
+        await @roll_back(depth, savepoint)
+        throw error
+      finally
+        transaction.ended = true
+        @current = outer
+
+    # An error of the rollback would hide that of the body.
+    roll_back := (depth: Int, savepoint: String) ->
+      try
+        await @command(depth == 0 then 'ROLLBACK' else "ROLLBACK TO SAVEPOINT #{savepoint}")
+      catch _: Error
+        pass
+
+    command := (sql: String) -> await @open_connection().command(sql)
+
+    affected_by := (sql: String, parameters: Value[] = []) ->
+      result := await @open_connection().run(sql, parameters)
+      case result
+        when Outcome
+          @last_id = result.last_insert_id
+          result.affected
+        when Result then 0
+
+    rows_of := (sql: String, parameters: Value[]): Promise<Row[]> ->
+      result := await @open_connection().run(sql, parameters)
+      case result
+        when Outcome then []
+        when Result
+          names := result.columns.map((column) -> column.name).to_array()
+          for index in 0..names.length
+            name := names[index]
+            if name in names[..index]
+              throw ValueError("two columns named '#{name}': name them apart with AS")
+          rows := result.rows.map((row) -> row_values(row, result.columns))
+          rows.map((values) -> Row(Map(names.zip(values)))).to_array()
+
+## The handle of an open transaction, as `MySQL.transaction` gives its body, which runs the
+## statements of the transaction. Once it has ended, or while one inside it is open, its methods
+## throw. One inside another is a savepoint of it, which rolls back alone.
+export class Transaction
+  args
+    private
+      database: MySQL
+      depth: Int
+  private var ended = false
+
+  ## As `MySQL.execute`, in the transaction.
+  execute := (sql: String, parameters: Value[] = []): Promise<Int> ->
+    @check()
+    await @database.affected_by(sql, parameters)
+
+  ## As `MySQL.query`, in the transaction.
+  query := (sql: String, parameters: Value[] = []): Promise<Row[]> ->
+    @check()
+    await @database.rows_of(sql, parameters)
+
+  ## As `MySQL.last_insert_id`.
+  last_insert_id := (): Int ->
+    @check()
+    @database.last_insert_id()
+
+  ## As `MySQL.transaction`, inside this one.
+  transaction := (body: (Transaction) -> Promise): Promise ->
+    @check()
+    await @database.run_transaction(body, @)
+
+  private check := (): void ->
+    throw ValueError('the transaction has ended') if @ended
+    throw ValueError('a transaction inside it is open') unless @database.current == @

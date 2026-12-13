@@ -1,0 +1,16 @@
+# The errors of ERR packets.
+import error_of from '../src/connection'
+import describe, test from 'std:test'
+
+describe 'error_of', ->
+  test 'reads the code, the SQLSTATE and the message', ->
+    error := error_of(b"&\x04#23000Duplicate entry")
+    assert error.code == 1062
+    assert error.state == '23000'
+    assert error.message == 'Duplicate entry'
+
+  test 'gives HY000 for an error without a SQLSTATE', ->
+    error := error_of(b"\x10\x04Too many connections")
+    assert error.code == 1040
+    assert error.state == 'HY000'
+    assert error.message == 'Too many connections'

@@ -1,0 +1,8 @@
+# What the package throws for the server's errors.
+
+## What the server fails a command with: its error number, as 1062 of a duplicate key, its SQLSTATE,
+## as `23000`, and its message.
+export struct MySQLError: Error
+  message: String
+  code: Int
+  state: String

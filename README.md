@@ -1,0 +1,47 @@
+# mysql
+
+A MySQL client for Lerta, which speaks MySQL's protocol itself, over std:net, so it needs no client library on the system.
+
+```lerta
+import MySQL from 'mysql'
+
+db := await MySQL.connect('127.0.0.1', user: 'app', password: 'secret', database: 'app')
+await db.execute('INSERT INTO people (name) VALUES (?)', ['ann'])
+for row in await db.query('SELECT id, name FROM people WHERE id >= ?', [1])
+  print "#{row.int('id')}: #{row.text('name')}"
+db.close()
+```
+
+| Name | |
+|---|---|
+| `MySQL.connect(host: String, { port = 3306, user: String, password = '', database: String?, tls = false, trusted: String?, server_public_key: String?, allow_public_key_retrieval = false }): Promise<MySQL>` | Connects as the user, to the database if one is given. With `tls`, the connection goes over TLS, verified for the host as `connect_tls` of std:net verifies it, against the certificates in PEM of `trusted` in place of the system's; `trusted` without `tls` throws. `server_public_key` and `allow_public_key_retrieval` are for a password without TLS (below). |
+| `db.execute(sql, parameters = []): Promise<Int>` | Runs one statement and gives the rows that it changed. |
+| `db.query(sql, parameters = []): Promise<Row[]>` | Runs one statement and gives its rows. Columns of one name throw: name them apart with `AS`. |
+| `db.last_insert_id(): Int` | The AUTO_INCREMENT id that the last `execute` gave, or 0. |
+| `db.transaction(body: (Transaction) -> Promise): Promise` | Runs the body in a transaction, given its handle, which runs its statements: commits it once the body ends, or rolls it back if the body or the commit throws, and throws again. One inside another is a savepoint, which rolls back alone. While one is open, the database's own statements throw. |
+| `db.close(): void` | Closes the connection; the methods throw after it. |
+| `Value` | `(Int \| Float \| String \| Binary)?`, as below. |
+| `Row` | A row, whose columns `int`, `float`, `text`, `blob` and `value` read by name, and `names` lists. |
+| `MySQLError` | What the server fails a command with: `message`, `code`, its error number, as 1062 of a duplicate key, and `state`, its SQLSTATE. |
+
+- **Statements** are prepared, so parameters are sent apart from the SQL, `?` taking each by place; a count of parameters that differs throws a `ValueError`. A statement that the server does not prepare, as `LOCK TABLES`, cannot be run.
+- **Values.** Integers and YEAR are `Int`s; a BIGINT UNSIGNED beyond the greatest `Int` throws a `CastError`. FLOAT and DOUBLE are `Float`s. DECIMAL, the dates and times, as `2024-02-29 13:04:05.123456` and `-838:59:59`, with as many digits of a second as the column has, and JSON are `String`s, as MySQL writes them. Text is a `String`, or a `Binary` where it is not UTF-8; BLOB, BINARY and BIT are `Binary`s. NULL is nil.
+- **Parameters** are sent as BIGINT, DOUBLE, text or BLOB, by the type of the value.
+- **Authentication** is by `caching_sha2_password` or `mysql_native_password`. `caching_sha2_password` asks for the password itself where the server has not cached the user's scramble, as at the first connection after it starts. The password then goes:
+  - over TLS, in the clear;
+  - without TLS, encrypted with `server_public_key`, the server's RSA public key in PEM, as its `Caching_sha2_password_rsa_public_key` status shows it;
+  - without TLS, with `allow_public_key_retrieval`, encrypted with the key that the server sends for it. An attacker on the way could send its own and read the password, so it is for a network that none can come between, as a private network of a cloud;
+  - otherwise nowhere: the connection throws an `IOError`, as libmysqlclient and Connector/J refuse it too.
+- **One at a time.** A connection runs one statement at a time: those called meanwhile wait their turn.
+- The connection talks utf8mb4.
+
+## Tests
+
+`compose.yaml` runs MySQL 8.4 with the users of `tests/data/init.sql`, for the tests that need a server:
+
+```sh
+docker compose up -d --wait
+MYSQL_TEST_PORT=3307 lerta test tests
+```
+
+Without `MYSQL_TEST_PORT`, those tests do not run.

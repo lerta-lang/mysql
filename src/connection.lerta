@@ -1,0 +1,340 @@
+# A connection to the server: its handshake and authentication, and the commands that it runs, one
+# at a time.
+import CACHING_SHA2, clear_password, encrypted_password, scramble from './auth'
+import MySQLError from './error'
+import Channel, Reader, Writer from './packet'
+import Value from './row'
+import Column, execute_payload from './values'
+import Signal from 'std:async'
+import connect_tcp, upgrade_tls from 'std:net'
+
+# The capabilities that the client asks for.
+CONNECT_WITH_DB := 0x8
+PROTOCOL_41 := 0x200
+SSL := 0x800
+TRANSACTIONS := 0x2000
+SECURE_CONNECTION := 0x8000
+MULTI_RESULTS := 0x20000
+PS_MULTI_RESULTS := 0x40000
+PLUGIN_AUTH := 0x80000
+PLUGIN_AUTH_LENENC_DATA := 0x200000
+BASE_CAPABILITIES := PROTOCOL_41 |
+  TRANSACTIONS |
+  SECURE_CONNECTION |
+  MULTI_RESULTS |
+  PS_MULTI_RESULTS |
+  PLUGIN_AUTH |
+  PLUGIN_AUTH_LENENC_DATA
+
+# The status that an OK or an EOF tells: another result follows.
+MORE_RESULTS_EXISTS := 0x0008
+
+# utf8mb4, with the collation that is MySQL's default.
+UTF8MB4 := 255
+MAX_PACKET := 0x1000000
+
+# The first bytes of the packets that the server answers with.
+OK := 0x00
+MORE_DATA := 0x01
+EOF := 0xFE
+AUTH_SWITCH := 0xFE
+ERR := 0xFF
+
+# caching_sha2_password's answers in MORE_DATA: the scramble was right, or the password is needed.
+FAST_AUTH_OK := 3
+FULL_AUTH := 4
+REQUEST_PUBLIC_KEY := b"\x02"
+
+# The commands.
+COM_QUERY := 0x03
+COM_STMT_PREPARE := 0x16
+COM_STMT_CLOSE := 0x19
+
+# What the server tells of a statement that changes rows.
+export struct Outcome
+  affected: Int
+  last_insert_id: Int
+
+# The rows of a statement that gives them, as the server sent them, which are read once the
+# exchange is over, so that a value that cannot be read leaves none of it unread.
+export struct Result
+  columns: Column[]
+  rows: Binary[]
+
+# A result of an execution, and whether another follows it.
+struct Step
+  value: Outcome | Result
+  more: Bool
+
+# Where and as whom the client connects.
+export struct Options
+  host: String
+  port: Int
+  user: String
+  password: String
+  database: String?
+  tls: Bool
+  trusted: String?
+  server_public_key: String?
+  allow_public_key_retrieval: Bool
+
+export class Connection
+  args
+    private channel: Channel
+
+  # Commands wait for those before them, as the server takes one at a time.
+  private var queue = done()
+
+  static open := (options: Options): Promise<Connection> ->
+    socket := await connect_tcp(options.host, options.port)
+    connection := Connection(Channel(socket))
+    try
+      await connection.authenticate(options)
+    catch error: Error
+      # The socket of TLS, where authentication started it.
+      connection.close()
+      throw error
+    connection
+
+  # Runs the statement with its parameters: its outcome, or its rows.
+  run := (sql: String, parameters: Value[]): Promise<Outcome | Result> ->
+    await @exclusive(-> await @execute(sql, parameters))
+
+  # Runs a statement without parameters that gives no rows, as those of transactions, which the
+  # server does not prepare.
+  command := (sql: String): Promise ->
+    await @exclusive(->
+      @channel.restart()
+      writer := Writer()
+      writer.int 1, COM_QUERY
+      writer.data sql.binary
+      await @channel.send(writer.binary())
+      await @results()
+    )
+
+  # Closed by its user, or by an error that broke an exchange.
+  private var closed = false
+
+  is_closed := (): Bool -> @closed
+
+  close := (): void ->
+    return if @closed
+    @closed = true
+    @channel.socket.close()
+
+  private
+    exclusive := <T>(command: () -> Promise<T>): Promise<T> ->
+      before := @queue
+      turn := Signal()
+      @queue = turn.promise()
+      try
+        await before
+        throw closed_error() if @closed
+        await command()
+      catch error: MySQLError | ValueError
+        throw error
+      catch error: Error
+        # Another error may come in the middle of an exchange, which nothing can read on from.
+        @close()
+        throw error
+      finally
+        turn.resolve()
+
+    authenticate := (options: Options) ->
+      handshake := Reader(await @channel.receive())
+      if handshake.peek() == ERR
+        handshake.int 1
+        throw error_of(handshake.rest())
+      handshake.int 1  # The protocol's version, 10.
+      handshake.terminated()  # The server's version.
+      handshake.int 4  # The connection's id.
+      nonce_start := handshake.data(8)
+      handshake.int 1
+      var capabilities = handshake.int(2)
+      handshake.int 1  # The server's character set.
+      handshake.int 2  # Its status.
+      capabilities |= handshake.int(2) << 16
+      nonce_length := handshake.int(1)
+      handshake.data 10
+      nonce_end := handshake.data(max(13, nonce_length - 8))
+      nonce := (nonce_start + nonce_end)[..20]
+      plugin := handshake.ended() then CACHING_SHA2 else handshake.terminated()
+
+      var asked = BASE_CAPABILITIES
+      asked |= CONNECT_WITH_DB if options.database != nil
+      if options.tls
+        throw IOError('the server does not take TLS') if capabilities & SSL == 0
+        asked |= SSL
+        await @channel.send(header_of(asked).binary())
+        @channel.socket = await upgrade_tls(@channel.socket, options.host, trusted: options.trusted)
+
+      response := header_of(asked)
+      response.terminated options.user
+      answer := scramble(plugin, options.password, nonce) else b''
+      response.counted answer
+      response.terminated database if database := options.database
+      response.terminated plugin
+      await @channel.send(response.binary())
+      await @finish_authentication(options, plugin, nonce)
+
+    # Answers what the server asks after the response, until it accepts or refuses.
+    finish_authentication := (options: Options, plugin: String, nonce: Binary) ->
+      var current_plugin = plugin
+      var current_nonce = nonce
+      while true
+        packet := await @channel.receive()
+        reader := Reader(packet)
+        case reader.int(1)
+          when OK then return
+          when ERR then throw error_of(reader.rest())
+          when AUTH_SWITCH
+            current_plugin = reader.terminated()
+            rest := reader.rest()
+            current_nonce = rest.last() == 0 then rest[..(rest.length - 1)] else rest
+            answer := scramble(
+              current_plugin
+              options.password
+              current_nonce
+            ) else throw unknown_plugin(current_plugin)
+            await @channel.send(answer)
+          when MORE_DATA
+            if reader.peek() == FAST_AUTH_OK and packet.length == 2
+              pass
+            else if reader.peek() == FULL_AUTH and packet.length == 2
+              await @send_password(options, current_nonce)
+            else
+              throw IOError('the server sent authentication data that the package does not know')
+          else throw IOError('the server sent an unknown packet during authentication')
+
+    # caching_sha2_password's full authentication: the password itself, in the clear over TLS, or
+    # encrypted with the server's public key. A key that the server sends over plain TCP may be
+    # an attacker's, so it is asked for only where the user allows it.
+    send_password := (options: Options, nonce: Binary) ->
+      if options.tls
+        await @channel.send(clear_password(options.password))
+        return
+      if key := options.server_public_key
+        await @channel.send(encrypted_password(options.password, nonce, key))
+        return
+      throw no_way_to_send_password() unless options.allow_public_key_retrieval
+      await @channel.send(REQUEST_PUBLIC_KEY)
+      reader := Reader(await @channel.receive())
+      throw IOError('the server sent no public key') unless reader.int(1) == MORE_DATA
+      key := reader.rest().text() else throw IOError('the server sent a public key that is not PEM')
+      await @channel.send(encrypted_password(options.password, nonce, key))
+
+    execute := (sql: String, parameters: Value[]) ->
+      (statement, parameter_count) := await @prepare(sql)
+      var results: (Outcome | Result)?
+      try
+        if parameters.length != parameter_count
+          throw ValueError(
+            "the statement takes #{parameter_count} parameters, not #{parameters.length}"
+          )
+        @channel.restart()
+        await @channel.send(execute_payload(statement, parameters))
+        results = await @results()
+      catch error: Error
+        # A failure to close it would hide the error, as of a connection that has broken.
+        try
+          await @close_statement(statement)
+        catch _: IOError
+          @close()
+        throw error
+      await @close_statement(statement)
+      results!
+
+    # The statement's id and the count of its parameters.
+    prepare := (sql: String) ->
+      @channel.restart()
+      command := Writer()
+      command.int 1, COM_STMT_PREPARE
+      command.data sql.binary
+      await @channel.send(command.binary())
+      reader := Reader(await @channel.receive())
+      throw error_of(reader.rest()) if reader.int(1) == ERR
+      statement := reader.int(4)
+      column_count := reader.int(2)
+      parameter_count := reader.int(2)
+      await @skip_definitions(parameter_count)
+      await @skip_definitions(column_count)
+      (statement, parameter_count)
+
+    skip_definitions := (count: Int) ->
+      return if count == 0
+      await @channel.receive() for _ in 0..count
+      await @channel.receive()  # EOF
+
+    # COM_STMT_CLOSE, which the server does not answer.
+    close_statement := (statement: Int) ->
+      @channel.restart()
+      command := Writer()
+      command.int 1, COM_STMT_CLOSE
+      command.int 4, statement
+      await @channel.send(command.binary())
+
+    # The first result of the execution, after those that follow it are read past, as of CALL.
+    results := ->
+      first := await @result()
+      var more = first.more
+      more = (await @result()).more while more
+      first.value
+
+    result := (): Promise<Step> ->
+      payload := await @channel.receive()
+      reader := Reader(payload)
+      case reader.peek()
+        when ERR
+          reader.int 1
+          throw error_of(reader.rest())
+        when OK
+          reader.int 1
+          affected := reader.length()!
+          last_insert_id := reader.length()!
+          status := reader.int(2)
+          { value: Outcome(affected, last_insert_id), more: status & MORE_RESULTS_EXISTS != 0 }
+        else
+          column_count := reader.length()!
+          columns: Column[]
+          columns.push Column.parse(await @channel.receive()) for _ in 0..column_count
+          await @channel.receive()  # EOF
+          rows: Binary[]
+          var status = 0
+          while true
+            row := await @channel.receive()
+            if row[0].to_int() == EOF and row.length < 9
+              status = Reader(row[3..]).int(2)
+              break
+            throw error_of(row[1..]) if row[0].to_int() == ERR
+            rows.push row
+          { value: Result(columns, rows), more: status & MORE_RESULTS_EXISTS != 0 }
+
+export closed_error := (): ValueError -> ValueError('the connection is closed')
+
+no_way_to_send_password := ->
+  IOError(
+    'the server asks for the password itself, which goes only over TLS, encrypted with ' +
+      'server_public_key, or with allow_public_key_retrieval'
+  )
+
+unknown_plugin := (plugin: String) ->
+  IOError("the server asks for authentication by #{plugin}, which the package does not take")
+
+# The part of the handshake response that SSLRequest sends alone.
+header_of := (capabilities: Int): Writer ->
+  writer := Writer()
+  writer.int 4, capabilities
+  writer.int 4, MAX_PACKET
+  writer.int 1, UTF8MB4
+  writer.int 1, 0 for _ in 0..23
+  writer
+
+# The error of an ERR packet's payload after its 0xFF.
+export error_of := (payload: Binary): MySQLError ->
+  reader := Reader(payload)
+  code := reader.int(2)
+  has_state := not reader.ended() and reader.peek() == b'#'[0].to_int()
+  state := has_state then reader.data(6)[1..].text()! else 'HY000'
+  { message: reader.rest().lossy_text(), code, state }
+
+done := (): Promise -> return

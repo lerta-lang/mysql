@@ -1,0 +1,4 @@
+# What the package gives: a client of MySQL's protocol, written in Lerta.
+export MySQLError from './src/error'
+export Row, Value from './src/row'
+export MySQL, Transaction from './src/database'

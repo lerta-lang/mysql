@@ -1,0 +1,180 @@
+# The values of the binary protocol: the parameters that a statement is executed with, and the
+# columns of the rows that it gives.
+import Reader, Writer from './packet'
+import Value from './row'
+
+extern lerta_mysql_double_of: (Int) -> Float
+extern lerta_mysql_bits_of: (Float) -> Int
+extern lerta_mysql_float_of: (Int) -> Float
+
+# The column types, as the protocol numbers them, that are read otherwise than as strings.
+TINY := 0x01
+SHORT := 0x02
+LONG := 0x03
+FLOAT := 0x04
+DOUBLE := 0x05
+NULL := 0x06
+TIMESTAMP := 0x07
+LONGLONG := 0x08
+INT24 := 0x09
+DATE := 0x0A
+TIME := 0x0B
+DATETIME := 0x0C
+YEAR := 0x0D
+DECIMAL := 0x00
+JSON := 0xF5
+NEW_DECIMAL := 0xF6
+BLOB := 0xFC
+VAR_STRING := 0xFD
+
+# The character set of bytes, rather than of text.
+BINARY_CHARSET := 63
+
+UNSIGNED_FLAG := 0x20
+
+# A column of the rows that a statement gives, as its definition tells it.
+export struct Column
+  name: String
+  type: Int
+  charset: Int
+  flags: Int
+
+  # The digits of the fraction of a second of a date or a time, 0 to 6.
+  decimals: Int
+
+  static parse := (payload: Binary): Column ->
+    reader := Reader(payload)
+    reader.counted() for _ in 0..4  # The catalog, the schema, the table and its original name.
+    name :=
+      reader.counted()?.text() else throw IOError('the server sent a column name that is not UTF-8')
+    reader.counted()  # The original name.
+    reader.length()  # The length of the fixed fields.
+    charset := reader.int(2)
+    reader.int 4  # The column's length.
+    type := reader.int(1)
+    flags := reader.int(2)
+    decimals := reader.int(1)
+    { name, type, charset, flags, decimals }
+
+# The payload of COM_STMT_EXECUTE: the statement and its parameters, each sent as the type of its
+# value.
+export execute_payload := (statement: Int, parameters: Value[]): Binary ->
+  writer := Writer()
+  writer.int 1, 0x17  # COM_STMT_EXECUTE
+  writer.int 4, statement
+  writer.int 1, 0  # No cursor.
+  writer.int 4, 1  # One iteration.
+  return writer.binary() if parameters.is_empty()
+
+  nulls: Byte[] = [0 for _ in 0..((parameters.length + 7) / 8)]
+  for index in 0..parameters.length
+    if parameters[index] == nil
+      nulls[index / 8] |= (1 << (index % 8)).to_byte()!
+  writer.data nulls.to_binary()
+  writer.int 1, 1  # The types follow.
+  for value in parameters
+    writer.int 2, type_of(value)
+  for value in parameters
+    case value
+      when Int then writer.int(8, value)
+      when Float then writer.int(8, lerta_mysql_bits_of(value))
+      when String then writer.counted(value.binary)
+      when Binary then writer.counted(value)
+      when nil then pass
+  writer.binary()
+
+type_of := (value: Value) ->
+  case value
+    when Int then LONGLONG
+    when Float then DOUBLE
+    when String then VAR_STRING
+    when Binary then BLOB
+    when nil then NULL
+
+# The values of a row of the binary protocol, after its 0x00, as the columns are.
+export row_values := (payload: Binary, columns: Column[]): Value[] ->
+  reader := Reader(payload)
+  reader.int 1  # 0x00
+  nulls := reader.data((columns.length + 7 + 2) / 8)
+  values: Value[]
+  for index in 0..columns.length
+    # The bitmap of a row starts at its third bit.
+    bit := index + 2
+    is_null := nulls[bit / 8] >> (bit % 8).to_byte()! & 1 == 1
+    values.push is_null then nil else value_of(reader, columns[index])
+  values
+
+value_of := (reader: Reader, column: Column): Value ->
+  unsigned := column.flags & UNSIGNED_FLAG != 0
+  case column.type
+    when TINY then integer(reader.int(1), 1, unsigned)
+    when SHORT, YEAR then integer(reader.int(2), 2, unsigned)
+    when LONG, INT24 then integer(reader.int(4), 4, unsigned)
+    when LONGLONG
+      value := reader.int(8)
+      if unsigned and value < 0
+        throw CastError("column '#{column.name}' holds an unsigned value too large for an Int")
+      value
+    when FLOAT then lerta_mysql_float_of(reader.int(4))
+    when DOUBLE then lerta_mysql_double_of(reader.int(8))
+    when DATE, DATETIME, TIMESTAMP then date_time(reader, column)
+    when TIME then time(reader, column)
+    else
+      bytes := reader.counted()!
+      is_text := column.charset != BINARY_CHARSET or column.type in [DECIMAL, NEW_DECIMAL, JSON]
+
+      # Text that is not UTF-8 is read as bytes.
+      return bytes unless is_text
+      return text if text := bytes.text()
+      bytes
+
+# The integer of the bytes, which the protocol sends as unsigned: one of a signed column with its
+# top bit set is negative.
+integer := (value: Int, bytes: Int, unsigned: Bool) ->
+  bits := 8 * bytes
+  if not unsigned and value >> (bits - 1) == 1
+    value - 1 << bits
+  else
+    value
+
+# `YYYY-MM-DD`, with ` HH:MM:SS` for a DATETIME or a TIMESTAMP, and the fraction of a second to
+# the column's digits. The server leaves out the parts that are zero.
+date_time := (reader: Reader, column: Column) ->
+  length := reader.int(1)
+  (year, month, day) :=
+    if length >= 4
+      (reader.int(2), reader.int(1), reader.int(1))
+    else
+      (0, 0, 0)
+  date := "#{digits(year, 4)}-#{digits(month, 2)}-#{digits(day, 2)}"
+  return date if column.type == DATE
+  (hours, minutes, seconds) :=
+    if length >= 7
+      (reader.int(1), reader.int(1), reader.int(1))
+    else
+      (0, 0, 0)
+  micros := length >= 11 then reader.int(4) else 0
+  "#{date} #{clock(hours, minutes, seconds)}#{fraction(micros, column)}"
+
+# `[-]HH:MM:SS`, its hours counting its days, with the fraction of a second to the column's digits.
+time := (reader: Reader, column: Column) ->
+  length := reader.int(1)
+  negative := length >= 8 and reader.int(1) == 1
+  (days, hours, minutes, seconds) :=
+    if length >= 8
+      (reader.int(4), reader.int(1), reader.int(1), reader.int(1))
+    else
+      (0, 0, 0, 0)
+  micros := length >= 12 then reader.int(4) else 0
+  sign := negative then '-' else ''
+  "#{sign}#{clock(days * 24 + hours, minutes, seconds)}#{fraction(micros, column)}"
+
+clock := (hours: Int, minutes: Int, seconds: Int) ->
+  "#{digits(hours, 2)}:#{digits(minutes, 2)}:#{digits(seconds, 2)}"
+
+# The microseconds to the column's digits, after a point, or nothing for a column of none.
+fraction := (micros: Int, column: Column) ->
+  return '' unless column.decimals in 1..=6
+  ".#{digits(micros / 10 ** (6 - column.decimals), column.decimals)}"
+
+digits := (value: Int, count: Int) -> value.to_string().pad_start(count, '0')

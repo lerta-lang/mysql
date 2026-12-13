@@ -1,0 +1,43 @@
+# What a client answers to the server's nonce, by the plugin that authenticates its user.
+import RSAPublicKey, sha1, sha256 from 'std:crypto'
+
+export NATIVE := 'mysql_native_password'
+export CACHING_SHA2 := 'caching_sha2_password'
+
+# The scramble of the password and the nonce that the plugin sends, or nil for a plugin that the
+# package does not know. An empty password is answered with nothing.
+export scramble := (plugin: String, password: String, nonce: Binary): Binary? ->
+  if plugin in [NATIVE, CACHING_SHA2]
+    return b'' if password.is_empty()
+    if plugin == NATIVE
+      native_scramble(password.binary, nonce)
+    else
+      sha2_scramble(password.binary, nonce)
+  else
+    nil
+
+# SHA1(password) XOR SHA1(nonce, SHA1(SHA1(password))).
+export native_scramble := (password: Binary, nonce: Binary): Binary ->
+  hashed := sha1(password)
+  xor(hashed, sha1(nonce + sha1(hashed)))
+
+# SHA256(password) XOR SHA256(SHA256(SHA256(password)), nonce).
+export sha2_scramble := (password: Binary, nonce: Binary): Binary ->
+  hashed := sha256(password)
+  xor(hashed, sha256(sha256(hashed) + nonce))
+
+# The password, ended by a NUL, as caching_sha2_password's full authentication takes it over TLS.
+export clear_password := (password: String): Binary -> password.binary + b"\0"
+
+# The password, ended by a NUL, XORed with the nonce and encrypted with the server's public key, as
+# caching_sha2_password's full authentication takes it without TLS.
+export encrypted_password := (password: String, nonce: Binary, public_key: String): Binary ->
+  key := RSAPublicKey.parse(public_key)
+  key.encrypt_oaep(xor(clear_password(password), nonce), SHA1)
+
+# The bytes XORed with the key, repeated as long as they are.
+export xor := (data: Binary, key: Binary): Binary ->
+  bytes: Byte[]
+  for index in 0..data.length
+    bytes.push data[index] ^ key[index % key.length]
+  bytes.to_binary()

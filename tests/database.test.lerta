@@ -1,0 +1,475 @@
+# The client against a server, as compose.yaml starts one: run with MYSQL_TEST_PORT set to its port,
+# and without it these tests run none.
+import './data/ca.pem' as CA: String
+import MySQL, MySQLError, Transaction, Value from '../exports'
+import env from 'std:process'
+import 'std:async'
+import assert_rejects, assert_throws, describe, test from 'std:test'
+
+PORT := env['MYSQL_TEST_PORT']?.parse_int()
+
+# A connection as the user of caching_sha2_password, to the tests' database. It takes the public
+# key that the server sends, as any connection may authenticate in full once a test has emptied
+# the server's cache.
+connect := ({ user = 'sha2', password = 'sha2 secret', tls = false, port: Int = PORT! }) ->
+  await MySQL.connect(
+    '127.0.0.1'
+    port: port
+    user: user
+    password: password
+    database: 'lerta_test'
+    tls: tls
+    trusted: tls then CA
+    allow_public_key_retrieval: true
+  )
+
+# Empties the server's cache of the scrambles that let a client in without its password, so that the
+# next connection authenticates in full.
+forget_scrambles := ->
+  root := await connect(user: 'root', password: 'root')
+  await root.execute('FLUSH PRIVILEGES')
+  root.close()
+
+# A table of its own for each test, which the tests share the database with.
+var tables = 0
+new_table := (db: MySQL, columns: String) ->
+  tables += 1
+  name := "t#{tables}"
+  await db.execute("DROP TABLE IF EXISTS #{name}")
+  await db.execute("CREATE TABLE #{name} (#{columns})")
+  name
+
+if PORT != nil
+  describe 'connect', ->
+    test 'authenticates by caching_sha2_password', ->
+      db := await connect()
+      assert (await db.query('SELECT CURRENT_USER() AS user'))[0].text('user') == 'sha2@%'
+
+    test 'authenticates in full with the public key that the server sends, if allowed', ->
+      await forget_scrambles()
+      db := await connect()
+      assert (await db.query('SELECT 1 AS one'))[0].int('one') == 1
+
+    test "authenticates in full with the server's public key that it is given", ->
+      root := await connect(user: 'root', password: 'root')
+      status := "SHOW STATUS LIKE 'Caching_sha2_password_rsa_public_key'"
+      key := (await root.query(status))[0].text('Value')!
+      await forget_scrambles()
+      db := await MySQL.connect(
+        '127.0.0.1', port: PORT, user: 'sha2', password: 'sha2 secret', server_public_key: key
+      )
+      assert (await db.query('SELECT 1 AS one'))[0].int('one') == 1
+
+    test 'throws for a server_public_key that is not one', ->
+      await forget_scrambles()
+      await assert_rejects(
+        ValueError('not an RSA public key in PEM, of whole bytes up to 4096 bits')
+        MySQL.connect(
+          '127.0.0.1', port: PORT, user: 'sha2', password: 'sha2 secret',
+          server_public_key: 'not PEM'
+        )
+      )
+
+    test 'refuses to authenticate in full without TLS or a public key', ->
+      await forget_scrambles()
+      await assert_rejects(
+        IOError(
+          'the server asks for the password itself, which goes only over TLS, encrypted with ' +
+            'server_public_key, or with allow_public_key_retrieval'
+        )
+        MySQL.connect('127.0.0.1', port: PORT, user: 'sha2', password: 'sha2 secret')
+      )
+
+    # The handshake names caching_sha2_password, so the server switches to the user's plugin.
+    test 'authenticates by mysql_native_password', ->
+      db := await connect(user: 'native', password: 'native secret')
+      assert (await db.query('SELECT CURRENT_USER() AS user'))[0].text('user') == 'native@%'
+
+    test 'authenticates with an empty password', ->
+      db := await connect(user: 'empty', password: '')
+      assert (await db.query('SELECT CURRENT_USER() AS user'))[0].text('user') == 'empty@%'
+
+    test 'goes over TLS, in full with the password in the clear', ->
+      await forget_scrambles()
+      db := await connect(user: 'tls', password: 'tls secret', tls: true)
+      cipher := (await db.query("SHOW STATUS LIKE 'Ssl_cipher'"))[0].text('Value')
+      assert cipher != nil and not cipher.is_empty()
+
+    test 'refuses a certificate that no trusted one signed', ->
+      await assert_rejects(
+        IOError(
+          'cannot start TLS with 127.0.0.1: the certificate is not signed by a trusted authority'
+        )
+        MySQL.connect('127.0.0.1', port: PORT, user: 'tls', password: 'tls secret', tls: true)
+      )
+
+    test 'throws for trusted without tls', ->
+      await assert_rejects(
+        ValueError('trusted goes only with tls')
+        MySQL.connect('127.0.0.1', port: PORT, user: 'tls', password: 'tls secret', trusted: CA)
+      )
+
+    test 'refuses a user who needs TLS without it', ->
+      try
+        await connect(user: 'tls', password: 'tls secret')
+        assert false
+      catch error: MySQLError
+        assert error.code == 1045
+
+    test 'throws the error that the server sends in place of its handshake', ->
+      root := await connect(user: 'root', password: 'root')
+      limit := (await root.query('SELECT @@GLOBAL.max_connections AS m'))[0].int('m')!
+
+      # Root may still connect, past the limit, to set it back.
+      await root.execute('SET GLOBAL max_connections = 1')
+      try
+        await connect()
+        assert false
+      catch error: MySQLError
+        assert error.code == 1040
+        assert error.message == 'Too many connections'
+      finally
+        await root.execute("SET GLOBAL max_connections = #{limit}")
+
+    test 'throws for a plugin that it does not take', ->
+      await assert_rejects(
+        IOError(
+          'the server asks for authentication by sha256_password, which the package does not take'
+        )
+        connect(user: 'other', password: 'other secret')
+      )
+
+    test 'refuses a wrong password', ->
+      try
+        await connect(password: 'wrong')
+        assert false
+      catch error: MySQLError
+        assert error.code == 1045
+        assert error.state == '28000'
+
+  describe 'query', ->
+    test 'reads each type of column', ->
+      db := await connect()
+      table := await new_table(db, '''
+        i INT, u INT UNSIGNED, t TINYINT, b BIGINT, f FLOAT, d DOUBLE, dec_ DECIMAL(10, 2),
+        s VARCHAR(10), bl BLOB, dt DATETIME(6), da DATE, ti TIME, y YEAR, j JSON
+        ''')
+      await db.execute(
+        "INSERT INTO #{table} VALUES (-5, 4000000000, -1, -9000000000, 1.5, 0.1, 12.34, 'héllo', " +
+          "x'00ff', '2024-02-29 13:04:05.123456', '2024-02-29', '-838:59:59', 2024, '{\"a\": 1}')"
+      )
+      row := (await db.query("SELECT * FROM #{table}"))[0]
+      assert row.int('i') == -5
+      assert row.int('u') == 4000000000
+      assert row.int('t') == -1
+      assert row.int('b') == -9000000000
+      assert row.float('f') == 1.5
+      assert row.float('d') == 0.1
+      assert row.text('dec_') == '12.34'
+      assert row.text('s') == 'héllo'
+      assert row.blob('bl') == b"\0\xff"
+      assert row.text('dt') == '2024-02-29 13:04:05.123456'
+      assert row.text('da') == '2024-02-29'
+      assert row.text('ti') == '-838:59:59'
+      assert row.int('y') == 2024
+      assert row.text('j') == '{"a": 1}'
+
+    test 'reads dates and times as MySQL writes them', ->
+      db := await connect()
+      sql := '''
+        SELECT CAST('2024-01-01 00:00:00' AS DATETIME(6)) AS midnight,
+          CAST('2024-01-01 00:00:00' AS DATETIME) AS whole,
+          CAST('2024-01-01 00:00:00.5' AS DATETIME(3)) AS millis,
+          CAST('00:00:00' AS TIME(6)) AS zero_time,
+          CAST('50:01:02.25' AS TIME(2)) AS days,
+          CAST('0000-00-00' AS DATE) AS invalid_date
+        '''
+      row := (await db.query(sql))[0]
+      assert row.text('midnight') == '2024-01-01 00:00:00.000000'
+      assert row.text('whole') == '2024-01-01 00:00:00'
+      assert row.text('millis') == '2024-01-01 00:00:00.500'
+      assert row.text('zero_time') == '00:00:00.000000'
+      assert row.text('days') == '50:01:02.25'
+      assert row.value('invalid_date') == nil
+
+    test 'reads a zero date and time, which the server sends without its parts', ->
+      db := await connect()
+      await db.execute("SET SESSION sql_mode = ''")
+      table := await new_table(db, 'dt DATETIME, da DATE')
+      await db.execute("INSERT INTO #{table} VALUES ('0000-00-00 00:00:00', '0000-00-00')")
+      row := (await db.query("SELECT * FROM #{table}"))[0]
+      assert row.text('dt') == '0000-00-00 00:00:00'
+      assert row.text('da') == '0000-00-00'
+
+    test "throws the server's error that comes after rows, and runs the next statement", ->
+      db := await connect()
+      sql := 'SELECT IF(n = 2, (SELECT 1 UNION SELECT 2), n) AS v FROM ' +
+        '(SELECT 1 AS n UNION ALL SELECT 2) AS t'
+      try
+        await db.query(sql)
+        assert false
+      catch error: MySQLError
+        assert error.code == 1242
+      assert (await db.query('SELECT 1 AS one'))[0].int('one') == 1
+
+    test 'reads integers of each size and sign', ->
+      db := await connect()
+      columns := 'a TINYINT UNSIGNED, b SMALLINT UNSIGNED, c MEDIUMINT, ' +
+        'd MEDIUMINT UNSIGNED, e BIGINT UNSIGNED'
+      table := await new_table(db, columns)
+      await db.execute("INSERT INTO #{table} VALUES (255, 65535, -8388608, 16777215, ?)", [INT_MAX])
+      row := (await db.query("SELECT * FROM #{table}"))[0]
+      assert row.int('a') == 255
+      assert row.int('b') == 65535
+      assert row.int('c') == -8388608
+      assert row.int('d') == 16777215
+      assert row.int('e') == INT_MAX
+
+    test 'throws for a BIGINT UNSIGNED beyond an Int, and runs the next statement', ->
+      db := await connect()
+      await assert_rejects(
+        CastError("column 'a' holds an unsigned value too large for an Int")
+        db.query('SELECT CAST(18446744073709551615 AS UNSIGNED) AS a, 1 AS b')
+      )
+      assert (await db.query('SELECT 42 AS n'))[0].int('n') == 42
+
+    test 'reads BIT and BINARY as a Binary', ->
+      db := await connect()
+      row := (await db.query("SELECT b'101' AS bits, CAST('ab' AS BINARY(3)) AS padded"))[0]
+      assert row.blob('bits') == b"\x05"
+      assert row.blob('padded') == b"ab\0"
+
+    test 'sends and reads a value longer than a packet', ->
+      db := await connect()
+      big := 'a'.repeat(17 * 1024 * 1024).binary
+      row := (await db.query('SELECT LENGTH(?) AS n, CAST(? AS BINARY) AS back', [big, big]))[0]
+      assert row.int('n') == big.length
+      assert row.blob('back') == big
+
+    # A payload of exactly the most that a packet holds goes on in an empty one.
+    test 'sends and reads a value whose packet is exactly full', ->
+      db := await connect()
+
+      # COM_STMT_EXECUTE's fields and the length take 18 bytes, a row's 6.
+      sent := 'a'.repeat(0xFFFFFF - 18).binary
+      assert (await db.query('SELECT LENGTH(?) AS n', [sent]))[0].int('n') == sent.length
+      read := 'a'.repeat(0xFFFFFF - 6).binary
+      assert (await db.query('SELECT CAST(? AS BINARY) AS b', [read]))[0].blob('b') == read
+
+    test 'reads a FLOAT as the Float of its 32 bits', ->
+      db := await connect()
+      row := (await db.query('SELECT CAST(0.1 AS FLOAT) AS f, 2 AS i'))[0]
+      assert row.float('f') == 0.10000000149011612
+      assert row.float('i') == 2.0
+
+    test 'throws for a column of another type, or of no such name', ->
+      db := await connect()
+      row := (await db.query("SELECT 'x' AS s"))[0]
+      assert_throws CastError("column 's' is a String, not an Int"), -> row.int('s')
+      assert_throws ValueError("no column named 'n'"), -> row.value('n')
+
+    test 'gives the first result of a procedure of several', ->
+      db := await connect()
+      rows := await db.query('CALL two_results()')
+      assert rows[0].names() == ['first']
+      assert (await db.query('SELECT 1 AS one'))[0].int('one') == 1
+
+    test 'throws for a statement that the server does not prepare', ->
+      db := await connect()
+      try
+        await db.query('LOCK TABLES no_such_table READ')
+        assert false
+      catch error: MySQLError
+        assert error.code == 1295
+
+    test 'reads NULL as nil', ->
+      db := await connect()
+      row := (await db.query('SELECT NULL AS a, 1 AS b, NULL AS c'))[0]
+      assert row.value('a') == nil
+      assert row.int('b') == 1
+      assert row.value('c') == nil
+
+    test 'sends each type of parameter', ->
+      db := await connect()
+      values: Value[] = [-9000000000, 0.30000000000000004, 'héllo', b"\0\xff", nil]
+      row := (await db.query('SELECT ? AS i, ? AS f, ? AS s, ? AS b, ? AS n', values))[0]
+      assert row.int('i') == -9000000000
+      assert row.float('f') == 0.30000000000000004
+      assert row.text('s') == 'héllo'
+      assert row.blob('b') == b"\0\xff"
+      assert row.value('n') == nil
+
+    test 'gives no rows of a statement that gives none', ->
+      db := await connect()
+      table := await new_table(db, 'id INT')
+      assert (await db.query("SELECT * FROM #{table}")).is_empty()
+
+    test 'throws for columns of one name', ->
+      db := await connect()
+      await assert_rejects(
+        ValueError("two columns named 'a': name them apart with AS")
+        db.query('SELECT 1 AS a, 2 AS a')
+      )
+
+    test 'throws for a count of parameters that differs', ->
+      db := await connect()
+      await assert_rejects(
+        ValueError('the statement takes 1 parameters, not 2')
+        db.query('SELECT ?', [1, 2])
+      )
+      assert (await db.query('SELECT 1 AS one'))[0].int('one') == 1
+
+    test "throws the server's error, and runs the next statement", ->
+      db := await connect()
+      try
+        await db.query('SELECT * FROM no_such_table')
+        assert false
+      catch error: MySQLError
+        assert error.code == 1146
+        assert error.state == '42S02'
+      assert (await db.query('SELECT 1 AS one'))[0].int('one') == 1
+
+    test 'runs statements called at once one after another', ->
+      db := await connect()
+      queries := [
+        for n in 0..10
+          db.query('SELECT ? AS n', [n])
+      ]
+      results := await queries.awaited()
+      assert results.map((rows) -> rows[0].int('n')).to_array() == [n for n in 0..10]
+
+  describe 'execute', ->
+    test 'gives the rows changed and the last id inserted', ->
+      db := await connect()
+      table := await new_table(db, 'id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(10)')
+      assert await db.execute("INSERT INTO #{table} (name) VALUES (?), (?)", ['ann', 'bob']) == 2
+      assert db.last_insert_id() == 1
+      assert await db.execute("INSERT INTO #{table} (name) VALUES (?)", ['cy']) == 1
+      assert db.last_insert_id() == 3
+      assert await db.execute("UPDATE #{table} SET name = 'x' WHERE id > ?", [1]) == 2
+
+    test 'keeps the last id inserted through a query', ->
+      db := await connect()
+      table := await new_table(db, 'id INT AUTO_INCREMENT PRIMARY KEY')
+      await db.execute("INSERT INTO #{table} () VALUES ()")
+      await db.query("SELECT * FROM #{table}")
+      assert db.last_insert_id() == 1
+
+    test 'gives 0 for a statement that gives rows', ->
+      db := await connect()
+      assert await db.execute('SELECT 1') == 0
+
+    test 'throws for a duplicate key', ->
+      db := await connect()
+      table := await new_table(db, 'id INT PRIMARY KEY')
+      await db.execute("INSERT INTO #{table} VALUES (1)")
+      try
+        await db.execute("INSERT INTO #{table} VALUES (1)")
+        assert false
+      catch error: MySQLError
+        assert error.code == 1062
+        assert error.state == '23000'
+
+  describe 'transaction', ->
+    count := (db: MySQL, table: String) ->
+      (await db.query("SELECT COUNT(*) AS n FROM #{table}"))[0].int('n')
+
+    test 'commits once the body ends', ->
+      db := await connect()
+      table := await new_table(db, 'id INT')
+      await db.transaction((tx) -> await tx.execute("INSERT INTO #{table} VALUES (1)"))
+      assert await count(db, table) == 1
+
+    test 'rolls back if the body throws, and throws again', ->
+      db := await connect()
+      table := await new_table(db, 'id INT')
+      body := (tx: Transaction): Promise ->
+        await tx.execute("INSERT INTO #{table} VALUES (1)")
+        throw ValueError('stop')
+      await assert_rejects(ValueError('stop'), db.transaction(body))
+      assert await count(db, table) == 0
+
+    test 'rolls back one inside another alone', ->
+      db := await connect()
+      table := await new_table(db, 'id INT')
+      outer := (tx: Transaction) ->
+        await tx.execute("INSERT INTO #{table} VALUES (1)")
+        inner := (inner_tx: Transaction): Promise ->
+          await inner_tx.execute("INSERT INTO #{table} VALUES (2)")
+          throw ValueError('stop')
+        await assert_rejects(ValueError('stop'), tx.transaction(inner))
+      await db.transaction(outer)
+      assert await count(db, table) == 1
+
+    test 'runs one inside another after another has ended', ->
+      db := await connect()
+      table := await new_table(db, 'id INT')
+      outer := (tx: Transaction) ->
+        for value in [1, 2]
+          inner := (inner_tx: Transaction): Promise ->
+            await inner_tx.execute("INSERT INTO #{table} VALUES (#{value})")
+          await tx.transaction(inner)
+      await db.transaction(outer)
+      assert await count(db, table) == 2
+
+    test 'commits one inside another with the outer', ->
+      db := await connect()
+      table := await new_table(db, 'id INT AUTO_INCREMENT PRIMARY KEY')
+      outer := (tx: Transaction) ->
+        await tx.execute("INSERT INTO #{table} () VALUES ()")
+        assert tx.last_insert_id() == 1
+        await tx.transaction((inner) -> await inner.execute("INSERT INTO #{table} () VALUES ()"))
+      await db.transaction(outer)
+      assert await count(db, table) == 2
+
+    test 'throws for a second started at once', ->
+      db := await connect()
+      first := db.transaction((_tx) -> pass)
+      await assert_rejects(ValueError('a transaction is open'), db.transaction((_tx) -> pass))
+      await first
+
+    test 'throws for its handle once it has ended, or while one inside it is open', ->
+      db := await connect()
+      var kept: Transaction?
+      outer := (tx: Transaction) ->
+        kept = tx
+        inner := (_inner: Transaction) ->
+          await assert_rejects(ValueError('a transaction inside it is open'), tx.query('SELECT 1'))
+        await tx.transaction(inner)
+      await db.transaction(outer)
+      ended := ValueError('the transaction has ended')
+      await assert_rejects(ended, kept!.query('SELECT 1'))
+      await assert_rejects(ended, kept!.execute('SELECT 1'))
+      await assert_rejects(ended, kept!.transaction((_tx) -> pass))
+
+    test 'throws the error of a body that closed the connection', ->
+      db := await connect()
+      body := (_tx: Transaction): Promise ->
+        db.close()
+        throw ValueError('stop')
+      await assert_rejects(ValueError('stop'), db.transaction(body))
+
+    test "throws for the database's statements while it is open", ->
+      db := await connect()
+      body := (_tx: Transaction) ->
+        await assert_rejects(ValueError('a transaction is open'), db.query('SELECT 1'))
+      await db.transaction(body)
+
+  describe 'close', ->
+    test 'makes the methods throw', ->
+      db := await connect()
+      db.close()
+      db.close()
+      closed := ValueError('the connection is closed')
+      await assert_rejects(closed, db.query('SELECT 1'))
+      await assert_rejects(closed, db.execute('SELECT 1'))
+      await assert_rejects(closed, db.transaction((_tx) -> pass))
+      assert_throws closed, -> db.last_insert_id()
+
+    test 'rejects the statements still waiting', ->
+      db := await connect()
+      first := db.query('SELECT SLEEP(0.1)')
+      second := db.query('SELECT 1')
+      db.close()
+      await assert_rejects(IOError("cannot read from 127.0.0.1:#{PORT}"), first)
+      await assert_rejects(ValueError('the connection is closed'), second)

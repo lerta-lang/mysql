@@ -1,0 +1,26 @@
+# The server that the tests run against: `docker compose up -d --wait`, then
+# `MYSQL_TEST_PORT=3307 lerta test tests`.
+services:
+  mysql:
+    # 8.4, the last that still has mysql_native_password, which the tests also cover.
+    image: mysql:8.4
+    command:
+      - --mysql-native-password=ON
+      - --ssl-ca=/etc/mysql/test/ca.pem
+      - --ssl-cert=/etc/mysql/test/server.pem
+      - --ssl-key=/etc/mysql/test/server.key
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+    ports:
+      - 127.0.0.1:3307:3306
+    volumes:
+      - ./tests/data/ca.pem:/etc/mysql/test/ca.pem:ro
+      - ./tests/data/server.pem:/etc/mysql/test/server.pem:ro
+      - ./tests/data/server.key:/etc/mysql/test/server.key:ro
+      - ./tests/data/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    tmpfs:
+      - /var/lib/mysql
+    healthcheck:
+      test: [CMD, mysqladmin, ping, -h, 127.0.0.1, -proot]
+      interval: 1s
+      retries: 60

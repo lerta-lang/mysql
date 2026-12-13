@@ -1,0 +1,138 @@
+# MySQL's packets over a socket, and the little-endian integers and strings that they hold.
+import Socket from 'std:net'
+
+# The most that one packet holds: a payload of it or more goes on in the packets after it.
+MAX_PAYLOAD := 0xFFFFFF
+
+# The packets of a connection, numbered as each exchange counts them from 0.
+export class Channel
+  args
+    var socket: Socket
+  var sequence = 0
+
+  # A command starts an exchange, whose packets count from 0 again.
+  restart := (): void -> @sequence = 0
+
+  send := (payload: Binary): Promise ->
+    var start = 0
+    while true
+      part := payload[start..min(start + MAX_PAYLOAD, payload.length)]
+      header := Writer()
+      header.int 3, part.length
+      header.int 1, @next()
+      await @socket.write(header.binary() + part)
+      start += part.length
+
+      # A payload of a whole number of full packets ends with an empty one.
+      break if part.length < MAX_PAYLOAD
+
+  receive := (): Promise<Binary> ->
+    var payload = b''
+    var length = MAX_PAYLOAD
+    while length == MAX_PAYLOAD
+      length = Reader(await @read(4)).int(3)
+      payload += await @read(length)
+      @next()
+    payload
+
+  private read := (count: Int) ->
+    await @socket.reader.read_exactly(count) else throw IOError('the server closed the connection')
+
+  next := (): Int ->
+    number := @sequence
+    @sequence = (@sequence + 1) & 0xFF
+    number
+
+# Builds a payload.
+export class Writer
+  private bytes: Byte[] = []
+
+  # The integer, of the count of bytes, little-endian.
+  int := (count: Int, value: Int): void ->
+    for place in 0..count
+      @bytes.push (value >> (8 * place) & 0xFF).to_byte()!
+
+  # A length-encoded integer, of 1, 3, 4 or 9 bytes as the value needs.
+  length := (value: Int): void ->
+    case
+      when value < 0xFB then @int(1, value)
+      when value <= 0xFFFF
+        @int 1, 0xFC
+        @int 2, value
+      when value <= 0xFFFFFF
+        @int 1, 0xFD
+        @int 3, value
+      else
+        @int 1, 0xFE
+        @int 8, value
+
+  data := (data: Binary): void -> @bytes.push byte for byte in data
+
+  # A string after its length.
+  counted := (data: Binary): void ->
+    @length data.length
+    @data data
+
+  # A string that a NUL ends.
+  terminated := (text: String): void ->
+    @data text.binary
+    @int 1, 0
+
+  binary := (): Binary -> @bytes.to_binary()
+
+# Reads a payload from its start.
+export class Reader
+  args
+    private payload: Binary
+  private var at = 0
+
+  ended := (): Bool -> @at >= @payload.length
+
+  peek := (): Int ->
+    @check 1
+    @payload[@at].to_int()
+
+  # The integer of the count of bytes, little-endian. Eight bytes are read as a signed Int, so
+  # that an unsigned one beyond it is negative.
+  int := (count: Int): Int ->
+    @check count
+    var value = 0
+    for place in 0..count
+      byte := @payload[@at + place].to_int()
+      top := place == 7 and byte >= 0x80
+      value |= (top then byte - 0x100 else byte) << (8 * place)
+    @at += count
+    value
+
+  # A length-encoded integer, or nil for its NULL, 0xFB.
+  length := (): Int? ->
+    first := @int(1)
+    case first
+      when 0xFB then nil
+      when 0xFC then @int(2)
+      when 0xFD then @int(3)
+      when 0xFE then @int(8)
+      else first
+
+  data := (count: Int): Binary ->
+    @check count
+    @at += count
+    @payload[(@at - count)..@at]
+
+  # A string after its length, or nil for NULL.
+  counted := (): Binary? ->
+    count := @length() else return nil
+    @data(count)
+
+  # A string that a NUL ends, or the payload's end.
+  terminated := (): String ->
+    end := @payload.index_of(b"\0", @at) else @payload.length
+    text := @payload[@at..end]
+    @at = min(end + 1, @payload.length)
+    text.text() else throw IOError('the server sent a name that is not UTF-8')
+
+  rest := (): Binary -> @data(@payload.length - @at)
+
+  private check := (count: Int): void ->
+    if @at + count > @payload.length
+      throw IOError('the server sent a packet shorter than its fields')

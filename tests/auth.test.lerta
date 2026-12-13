@@ -1,0 +1,25 @@
+# The scrambles of a password and a nonce, against those that Python's hashlib computes.
+import CACHING_SHA2, NATIVE, scramble, xor from '../src/auth'
+import describe, test from 'std:test'
+
+NONCE := b"\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0B\x0C\r\x0E\x0F\x10\x11\x12\x13\x14"
+
+describe 'scramble', ->
+  test 'of mysql_native_password', ->
+    assert
+      scramble(NATIVE, 'secret', NONCE)?.to_hex() == 'b32bb3a583e1340c0a1108d58b1be49781ad8c2f'
+
+  test 'of caching_sha2_password', ->
+    expected := '746ebe205d56a0707acb3e796e834e0dd7b1d61743b26bd5202c7a623230c7c9'
+    assert scramble(CACHING_SHA2, 'secret', NONCE)?.to_hex() == expected
+
+  test 'of an empty password is empty', ->
+    assert scramble(NATIVE, '', NONCE) == b''
+    assert scramble(CACHING_SHA2, '', NONCE) == b''
+
+  test 'of a plugin that it does not know is nil', ->
+    assert scramble('sha256_password', 'secret', NONCE) == nil
+    assert scramble('sha256_password', '', NONCE) == nil
+
+describe 'xor', ->
+  test 'repeats the key', -> assert xor(b"\0\0\0", b"\x01\x02") == b"\x01\x02\x01"

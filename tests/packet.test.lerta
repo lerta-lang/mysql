@@ -1,0 +1,64 @@
+# The packets: the integers and strings of a payload, and payloads split into packets.
+import Reader, Writer from '../src/packet'
+import describe, test from 'std:test'
+
+describe 'Writer and Reader', ->
+  test 'read back integers of each size', ->
+    writer := Writer()
+    writer.int 1, 0xAB
+    writer.int 2, 0xBEEF
+    writer.int 3, 0x123456
+    writer.int 4, 0x89ABCDEF
+    writer.int 8, -2
+    reader := Reader(writer.binary())
+    assert reader.int(1) == 0xAB
+    assert reader.int(2) == 0xBEEF
+    assert reader.int(3) == 0x123456
+    assert reader.int(4) == 0x89ABCDEF
+    assert reader.int(8) == -2
+    assert reader.ended()
+
+  test 'write integers little-endian', ->
+    writer := Writer()
+    writer.int 4, 0x01020304
+    assert writer.binary() == b"\x04\x03\x02\x01"
+
+  test 'read back lengths at the bounds of each size', ->
+    values := [0, 0xFA, 0xFB, 0xFFFF, 0x10000, 0xFFFFFF, 0x1000000, INT_MAX]
+    writer := Writer()
+    writer.length value for value in values
+    reader := Reader(writer.binary())
+    assert reader.length() == value for value in values
+    assert reader.ended()
+
+  test 'write lengths of 1, 3, 4 and 9 bytes', ->
+    for (value, size) in [(0xFA, 1), (0xFB, 3), (0x10000, 4), (0x1000000, 9)]
+      writer := Writer()
+      writer.length value
+      assert writer.binary().length == size
+
+  test 'read NULL as nil', ->
+    reader := Reader(b"\xFB\xFB")
+    assert reader.length() == nil
+    assert reader.counted() == nil
+
+  test 'read back strings', ->
+    writer := Writer()
+    writer.counted b'abc'
+    writer.terminated 'name'
+    writer.data b'rest'
+    reader := Reader(writer.binary())
+    assert reader.counted() == b'abc'
+    assert reader.terminated() == 'name'
+    assert reader.rest() == b'rest'
+
+  test 'read a NUL-ended string up to the end without its NUL', ->
+    assert Reader(b'name').terminated() == 'name'
+
+  test 'throws for a payload shorter than its fields', ->
+    reader := Reader(b"\x01")
+    try
+      reader.int 2
+      assert false
+    catch error: IOError
+      assert error.message == 'the server sent a packet shorter than its fields'
