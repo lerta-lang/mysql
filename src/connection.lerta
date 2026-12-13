@@ -82,8 +82,12 @@ export class Connection
   args
     private channel: Channel
 
-  # Commands wait for those before them, as the server takes one at a time.
-  private var queue = done()
+  # Commands wait for those before them, as the server takes one at a time: each waiting has a
+  # Signal of its own, which the one before resolves to hand on its turn, so that a cancel of one
+  # that waits rejects only its own.
+  private
+    var busy = false
+    waiting: Signal[] = []
 
   static open := (options: Options): Promise<Connection> ->
     socket := await connect_tcp(options.host, options.port)
@@ -124,21 +128,38 @@ export class Connection
 
   private
     exclusive := <T>(command: () -> Promise<T>): Promise<T> ->
-      before := @queue
-      turn := Signal()
-      @queue = turn.promise()
+      await @take_turn()
       try
-        await before
         throw closed_error() if @closed
         await command()
       catch error: MySQLError | ValueError
         throw error
       catch error: Error
-        # Another error may come in the middle of an exchange, which nothing can read on from.
+        # Another error, a cancel too, may come in the middle of an exchange, which nothing can read
+        # on from.
         @close()
         throw error
       finally
-        turn.resolve()
+        @hand_on_turn()
+
+    take_turn := ->
+      unless @busy
+        @busy = true
+        return
+      turn := Signal()
+      @waiting.push turn
+      try
+        await turn.promise()
+      catch error: CancelledError
+        # Handed the turn as the cancel came, which is then the next one's.
+        @hand_on_turn() unless @waiting.remove(turn)
+        throw error
+
+    hand_on_turn := ->
+      if @waiting.is_empty()
+        @busy = false
+      else
+        @waiting.remove_at(0).resolve()
 
     authenticate := (options: Options) ->
       handshake := Reader(await @channel.receive())
@@ -336,5 +357,3 @@ export error_of := (payload: Binary): MySQLError ->
   has_state := not reader.ended() and reader.peek() == b'#'[0].to_int()
   state := has_state then reader.data(6)[1..].text()! else 'HY000'
   { message: reader.rest().lossy_text(), code, state }
-
-done := (): Promise -> return

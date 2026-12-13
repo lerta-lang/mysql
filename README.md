@@ -32,7 +32,7 @@ db.close()
   - without TLS, encrypted with `server_public_key`, the server's RSA public key in PEM, as its `Caching_sha2_password_rsa_public_key` status shows it;
   - without TLS, with `allow_public_key_retrieval`, encrypted with the key that the server sends for it. An attacker on the way could send its own and read the password, so it is for a network that none can come between, as a private network of a cloud;
   - otherwise nowhere: the connection throws an `IOError`, as libmysqlclient and Connector/J refuse it too.
-- **One at a time.** A connection runs one statement at a time: those called meanwhile wait their turn.
+- **One at a time.** A connection runs one statement at a time: those called meanwhile wait their turn. Cancelling a statement that waits its turn takes it out of the line; cancelling one under way closes the connection, which cannot tell where the server's answer ends.
 - The connection talks utf8mb4.
 
 ## Tests
