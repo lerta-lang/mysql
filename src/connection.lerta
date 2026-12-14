@@ -4,6 +4,7 @@ import CACHING_SHA2, clear_password, encrypted_password, scramble from './auth'
 import MySQLError from './error'
 import Channel, Reader, Writer from './packet'
 import Value from './row'
+import Prepared, Statements from './statements'
 import Column, execute_payload from './values'
 import Signal from 'std:async'
 import connect_tcp, upgrade_tls from 'std:net'
@@ -77,10 +78,13 @@ export struct Options
   trusted: String?
   server_public_key: String?
   allow_public_key_retrieval: Bool
+  statement_cache: Int
 
 export class Connection
   args
-    private channel: Channel
+    private
+      channel: Channel
+      statements: Statements
 
   # Commands wait for those before them, as the server takes one at a time: each waiting has a
   # Signal of its own, which the one before resolves to hand on its turn, so that a cancel of one
@@ -91,7 +95,8 @@ export class Connection
 
   static open := (options: Options): Promise<Connection> ->
     socket := await connect_tcp(options.host, options.port)
-    connection := Connection(Channel(socket))
+    statements := Statements(options.statement_cache)
+    connection := Connection(statements, channel: Channel(socket))
     try
       await connection.authenticate(options)
     catch error: Error
@@ -245,28 +250,36 @@ export class Connection
       await @channel.send(encrypted_password(options.password, nonce, key))
 
     execute := (sql: String, parameters: Value[]) ->
-      (statement, parameter_count) := await @prepare(sql)
+      prepared := @statements.take(sql) else await @prepare(sql)
       var results: (Outcome | Result)?
       try
-        if parameters.length != parameter_count
+        if parameters.length != prepared.parameter_count
           throw ValueError(
-            "the statement takes #{parameter_count} parameters, not #{parameters.length}"
+            "the statement takes #{prepared.parameter_count} parameters, not #{parameters.length}"
           )
         @channel.restart()
-        await @channel.send(execute_payload(statement, parameters))
+        await @channel.send(execute_payload(prepared.id, parameters))
         results = await @results()
-      catch error: Error
-        # A failure to close it would hide the error, as of a connection that has broken.
+      catch error: MySQLError | ValueError
+        # The statement is as it was. After another error, the connection closes, and the server
+        # closes its statements.
         try
-          await @close_statement(statement)
+          await @keep(sql, prepared)
         catch _: IOError
+          # A failure to close one dropped would hide the error, as of a connection that has broken.
           @close()
         throw error
-      await @close_statement(statement)
+      await @keep(sql, prepared)
       results!
 
-    # The statement's id and the count of its parameters.
-    prepare := (sql: String) ->
+    # Keeps the statement, and closes those dropped: all of them after a SET, which may change the
+    # settings, as sql_mode, that the server prepared them under.
+    keep := (sql: String, prepared: Prepared) ->
+      dropped := @statements.keep(sql, prepared)
+      all := is_set(sql) then [dropped..., @statements.clear()...] else dropped
+      await @close_statement(statement.id) for statement in all
+
+    prepare := (sql: String): Promise<Prepared> ->
       @channel.restart()
       command := Writer()
       command.int 1, COM_STMT_PREPARE
@@ -279,7 +292,7 @@ export class Connection
       parameter_count := reader.int(2)
       await @skip_definitions(parameter_count)
       await @skip_definitions(column_count)
-      (statement, parameter_count)
+      { id: statement, parameter_count }
 
     skip_definitions := (count: Int) ->
       return if count == 0
@@ -331,6 +344,12 @@ export class Connection
           { value: Result(columns, rows), more: status & MORE_RESULTS_EXISTS != 0 }
 
 export closed_error := (): ValueError -> ValueError('the connection is closed')
+
+# Whether the SQL begins with SET, after blanks, as a word that no letter follows: that of a SET of
+# a session's variable.
+export is_set := (sql: String): Bool ->
+  rest := sql.trim_start().to_lower().without_prefix('set') else return false
+  rest.skip_while((char) -> char.is_letter()) == rest
 
 no_way_to_send_password := ->
   IOError(

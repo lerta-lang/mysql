@@ -1,0 +1,39 @@
+# The statements that a connection keeps prepared, so that one of the same SQL runs again without
+# being prepared again.
+
+## A statement that the server has prepared: its id, and the count of its parameters.
+export struct Prepared
+  id: Int
+  parameter_count: Int
+
+## The statements of a connection that are no longer in use, kept by their SQL up to `capacity`,
+## the least recently used dropped first.
+export class Statements
+  args
+    private capacity: Int
+
+  # In the order of their use, as a key removed and added again counts as new.
+  private kept: Map<String, Prepared> = {}
+
+  ## The statement kept of `sql`, which it keeps no longer until it is kept again.
+  take := (sql: String): Prepared? ->
+    prepared := @kept[sql] else return nil
+    @kept.remove sql
+    prepared
+
+  ## Keeps none, and gives those that it kept, which the server is to close.
+  clear := (): Prepared[] ->
+    dropped := @kept.values().to_array()
+    @kept.remove sql for sql in @kept.keys().to_array()
+    dropped
+
+  ## Keeps the statement of `sql`, and gives those that it drops, as beyond its capacity, which the
+  ## server is to close.
+  keep := (sql: String, prepared: Prepared): Prepared[] ->
+    @kept[sql] = prepared
+    dropped: Prepared[]
+    while @kept.length > @capacity
+      oldest := @kept.keys().next()
+      dropped.push @kept[oldest]!
+      @kept.remove oldest
+    dropped

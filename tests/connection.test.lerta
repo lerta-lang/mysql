@@ -1,5 +1,5 @@
 # The errors of ERR packets.
-import error_of from '../src/connection'
+import error_of, is_set from '../src/connection'
 import describe, test from 'std:test'
 
 describe 'error_of', ->
@@ -14,3 +14,11 @@ describe 'error_of', ->
     assert error.code == 1040
     assert error.state == 'HY000'
     assert error.message == 'Too many connections'
+
+describe 'is_set', ->
+  test 'tells a statement that begins with SET, after blanks, in any case', ->
+    assert is_set('SET sql_mode = 1')
+    assert is_set("  set@@session.sql_mode = ''")
+    assert not is_set('SETTINGS')
+    assert not is_set('SELECT 1')
+    assert not is_set('')

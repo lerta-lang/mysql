@@ -1,0 +1,34 @@
+# The statements that a connection keeps prepared.
+import Prepared, Statements from '../src/statements'
+import describe, test from 'std:test'
+
+prepared := (id: Int): Prepared -> { id, parameter_count: 0 }
+
+describe 'Statements', ->
+  test 'gives a statement kept, and no longer until it is kept again', ->
+    statements := Statements(2)
+    assert statements.take('SELECT 1') == nil
+    assert statements.keep('SELECT 1', prepared(1)).is_empty()
+    assert statements.take('SELECT 1') == prepared(1)
+    assert statements.take('SELECT 1') == nil
+
+  test 'drops the least recently used beyond its capacity', ->
+    statements := Statements(2)
+    statements.keep 'SELECT 1', prepared(1)
+    statements.keep 'SELECT 2', prepared(2)
+    statements.keep 'SELECT 1', statements.take('SELECT 1')!
+    assert statements.keep('SELECT 3', prepared(3)) == [prepared(2)]
+    assert statements.take('SELECT 2') == nil
+    assert statements.take('SELECT 1') == prepared(1)
+
+  test 'of capacity 0 keeps none', ->
+    statements := Statements(0)
+    assert statements.keep('SELECT 1', prepared(1)) == [prepared(1)]
+    assert statements.take('SELECT 1') == nil
+
+  test 'gives all that it kept when cleared, and keeps none', ->
+    statements := Statements(2)
+    statements.keep 'SELECT 1', prepared(1)
+    statements.keep 'SELECT 2', prepared(2)
+    assert statements.clear() == [prepared(1), prepared(2)]
+    assert statements.take('SELECT 1') == nil

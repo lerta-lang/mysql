@@ -11,7 +11,9 @@ PORT := env['MYSQL_TEST_PORT']?.parse_int()
 # A connection as the user of caching_sha2_password, to the tests' database. It takes the public
 # key that the server sends, as any connection may authenticate in full once a test has emptied
 # the server's cache.
-connect := ({ user = 'sha2', password = 'sha2 secret', tls = false, port: Int = PORT! }) ->
+connect := (
+  { user = 'sha2', password = 'sha2 secret', tls = false, port: Int = PORT!, statement_cache = 16 }
+) ->
   await MySQL.connect(
     '127.0.0.1'
     port: port
@@ -21,6 +23,7 @@ connect := ({ user = 'sha2', password = 'sha2 secret', tls = false, port: Int = 
     tls: tls
     trusted: tls then CA
     allow_public_key_retrieval: true
+    statement_cache: statement_cache
   )
 
 # Empties the server's cache of the scrambles that let a client in without its password, so that the
@@ -597,6 +600,101 @@ if PORT != nil
       body := (_tx: Transaction) ->
         await assert_rejects(ValueError('a transaction is open'), db.query('SELECT 1'))
       await db.transaction(body)
+
+  describe 'statement_cache', ->
+    # The statements that the session has prepared and closed, by its status. Its own query is
+    # prepared at its first run, and counts in what it reads; a statement is closed once it has run,
+    # so a close counts in the status read after it, not in the status of the run that drops it.
+    counts := (db: MySQL) ->
+      rows := await db.query("SHOW SESSION STATUS LIKE 'Com_stmt_%'")
+      count := (name: String) ->
+        row := rows.find((row) -> row.text('Variable_name') == name)!
+        row.text('Value')!.parse_int()!
+      [count('Com_stmt_prepare'), count('Com_stmt_close')]
+
+    test 'runs a statement again without preparing it again', ->
+      db := await connect()
+      select := 'SELECT ? AS n'
+
+      # The status query kept too, after its first run.
+      assert (await db.query(select, [1]))[0].int('n') == 1
+      before := await counts(db)
+      for n in [2, 3]
+        assert (await db.query(select, [n]))[0].int('n') == n
+      assert await counts(db) == before
+
+    test 'closes the least recently used beyond its capacity, and of 0 each', ->
+      db := await connect(statement_cache: 1)
+      before := await counts(db)
+      await db.query('SELECT 1')
+      await db.query('SELECT 2')
+      after := await counts(db)
+
+      # The status query too, dropped by SELECT 1 and prepared again; a statement is closed once
+      # it has run, after the status that it reads.
+      assert after == [before[0] + 3, before[1] + 2]
+      none := await connect(statement_cache: 0)
+      first := await counts(none)
+      await none.query('SELECT 1')
+      assert await counts(none) == [first[0] + 2, first[1] + 2]
+
+    test 'keeps a statement that threw', ->
+      db := await connect()
+      table := await new_table(db, 'id INT PRIMARY KEY')
+      insert := "INSERT INTO #{table} (id) VALUES (?)"
+      await db.execute(insert, [1])
+      before := await counts(db)
+      await assert_rejects(
+        ValueError('the statement takes 1 parameters, not 0')
+        db.execute(insert)
+      )
+      try
+        await db.execute(insert, [1])
+        assert false
+      catch error: MySQLError
+        assert error.code == 1062
+      assert await db.execute(insert, [2]) == 1
+      assert await counts(db) == before
+
+    test 'closes them all after a SET, under whose settings they run anew', ->
+      db := await connect()
+      concat := "SELECT 'a' || 'b' AS c"
+      assert (await db.query(concat))[0].value('c') == 0
+      await db.execute(" set@@session.sql_mode = CONCAT(@@sql_mode, ',PIPES_AS_CONCAT')")
+      assert (await db.query(concat))[0].text('c') == 'ab'
+
+    test 'closes one dropped after a statement that threw', ->
+      db := await connect(statement_cache: 1)
+      await db.query('SELECT 1')
+      before := await counts(db)
+      await assert_rejects(
+        ValueError('the statement takes 1 parameters, not 0')
+        db.query('SELECT ?')
+      )
+      assert await counts(db) == [before[0] + 2, before[1] + 2]
+
+    test 'runs a statement of a transaction again after it', ->
+      db := await connect()
+      select := 'SELECT 1 AS one'
+      await db.transaction((tx) -> assert((await tx.query(select))[0].int('one') == 1))
+      before := await counts(db)
+      assert (await db.query(select))[0].int('one') == 1
+      assert await counts(db) == before
+
+    test 'gives the columns of a table that has changed since', ->
+      db := await connect()
+      table := await new_table(db, 'id INT')
+      await db.execute("INSERT INTO #{table} (id) VALUES (1)")
+      select := "SELECT * FROM #{table}"
+      assert (await db.query(select))[0].names() == ['id']
+      await db.execute("ALTER TABLE #{table} ADD COLUMN name TEXT")
+      assert (await db.query(select))[0].names() == ['id', 'name']
+
+    test 'throws for a negative one', ->
+      await assert_rejects(
+        ValueError('a negative statement_cache: -1')
+        connect(statement_cache: -1)
+      )
 
   describe 'close', ->
     test 'makes the methods throw', ->

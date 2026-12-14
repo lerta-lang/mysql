@@ -18,7 +18,9 @@ export class MySQL
   ## TLS; without TLS, encrypted with `server_public_key`, the server's RSA public key in PEM, or,
   ## with `allow_public_key_retrieval`, with the key that the server sends, which an attacker on
   ## the way could send in its place. Without any of these, the connection throws then. `trusted`
-  ## without `tls` throws, as the connection would go in the clear.
+  ## without `tls` throws, as the connection would go in the clear. It keeps up to
+  ## `statement_cache` statements prepared, by their SQL, so that one of the same SQL runs again
+  ## without being prepared again.
   static connect := (
     host: String
     {
@@ -30,12 +32,14 @@ export class MySQL
       trusted: String?
       server_public_key: String?
       allow_public_key_retrieval = false
+      statement_cache = 16
     }
   ): Promise<MySQL> ->
     throw ValueError('trusted goes only with tls') if trusted != nil and not tls
+    throw ValueError("a negative statement_cache: #{statement_cache}") if statement_cache < 0
     options := Options
       host, port, user, password, database, tls, trusted, server_public_key,
-      allow_public_key_retrieval
+      allow_public_key_retrieval, statement_cache
     MySQL(await Connection.open(options))
 
   ## Runs one statement with its parameters by place, for `?`, and gives the number of rows that
