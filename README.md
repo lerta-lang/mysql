@@ -2,7 +2,7 @@
 
 A MySQL client for Lerta, which speaks MySQL's protocol itself, over std:net, so it needs no client library on the system.
 
-A package takes it as a dependency in its `package.llit`: `dependencies: { 'mysql': 'github.com/lerta-lang/mysql@0.1.0' }`.
+A package takes it as a dependency by `lerta add github.com/lerta-lang/mysql`, which writes its newest version to the package's `package.llit`.
 
 ```lerta
 import MySQL from 'mysql'
