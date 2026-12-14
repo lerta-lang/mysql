@@ -1,0 +1,15 @@
+# What the package tells of a statement by its first word, after what the server skips before it:
+# blanks and comments, `-- ` with a blank after it, `#` and `/* */`, and the start of an executable
+# comment, `/*!` or `/*!80000`, whose text the server runs, and the `*/` that ends one.
+SKIPPED := '(?i)^(?:\s|#[^\n]*|--\s[^\n]*|/\*(?:\*/|[^!](?s:.)*?\*/)|/\*!\d*|\*/)*'
+
+SET := Regex(SKIPPED + 'set\b')
+
+# Those of the statements that end a transaction that the server prepares.
+TRANSACTION_END := Regex(SKIPPED + '(?:commit|rollback)\b')
+
+## Whether it is a SET, as of a session's variable.
+export is_set := (sql: String): Bool -> SET.test(sql)
+
+## Whether it is a COMMIT or a ROLLBACK.
+export is_transaction_end := (sql: String): Bool -> TRANSACTION_END.test(sql)

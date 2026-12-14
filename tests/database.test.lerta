@@ -484,6 +484,23 @@ if PORT != nil
       await assert_rejects(ValueError('the transaction has ended'), ended!.execute_for_id(insert))
 
   describe 'transaction', ->
+    test 'is the only way to end one', ->
+      db := await connect()
+      table := await new_table(db, 'id INT')
+      refused := (sql: String) ->
+        ValueError('a statement that ends a transaction, which transaction runs: ' + sql)
+      await assert_rejects(refused('COMMIT'), db.execute('COMMIT'))
+      await assert_rejects(refused("# c\nROLLBACK"), db.query("# c\nROLLBACK"))
+      body := (tx: Transaction): Promise ->
+        await tx.execute("INSERT INTO #{table} (id) VALUES (1)")
+        await assert_rejects(refused('COMMIT'), tx.execute('COMMIT'))
+        await assert_rejects(refused('rollback'), tx.execute_for_id('rollback'))
+        rollback_to := 'ROLLBACK TO SAVEPOINT x'
+        await assert_rejects(refused(rollback_to), tx.execute(rollback_to))
+        throw ValueError('stop')
+      await assert_rejects(ValueError('stop'), db.transaction(body))
+      assert await count(db, table) == 0
+
     test 'commits once the body ends', ->
       db := await connect()
       table := await new_table(db, 'id INT')

@@ -4,6 +4,7 @@ import CACHING_SHA2, clear_password, encrypted_password, scramble from './auth'
 import MySQLError from './error'
 import Channel, Reader, Writer from './packet'
 import Value from './row'
+import is_set from './sql'
 import Prepared, Statements from './statements'
 import Column, execute_payload from './values'
 import Signal from 'std:async'
@@ -344,9 +345,6 @@ export class Connection
           { value: Result(columns, rows), more: status & MORE_RESULTS_EXISTS != 0 }
 
 export closed_error := (): ValueError -> ValueError('the connection is closed')
-
-# Whether the SQL begins with SET, after blanks: that of a SET of a session's variable.
-export is_set := (sql: String): Bool -> /^\s*set\b/i.test(sql)
 
 no_way_to_send_password := ->
   IOError(

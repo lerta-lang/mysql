@@ -1,5 +1,6 @@
 # The errors of ERR packets.
-import error_of, is_set from '../src/connection'
+import error_of from '../src/connection'
+import is_set, is_transaction_end from '../src/sql'
 import describe, test from 'std:test'
 
 describe 'error_of', ->
@@ -16,9 +17,39 @@ describe 'error_of', ->
     assert error.message == 'Too many connections'
 
 describe 'is_set', ->
-  test 'tells a statement that begins with SET, after blanks, in any case', ->
+  test 'tells a statement that begins with SET, after blanks and comments, executable ones too', ->
     assert is_set('SET sql_mode = 1')
     assert is_set("  set@@session.sql_mode = ''")
+    assert is_set("/* a */ # b\n-- c\n SET a = 1")
+    assert is_set('/*!40101 SET sql_mode = 1 */')
+    assert is_set('/*!80000 */ SET a = 1')
+    assert not is_set('/* SET */ SELECT 1')
     assert not is_set('SETTINGS')
+    assert not is_set('--SET a = 1')
     assert not is_set('SELECT 1')
     assert not is_set('')
+
+describe 'is_transaction_end', ->
+  test 'tells a COMMIT or a ROLLBACK, after comments, in executable ones too', ->
+    for sql in [
+      'COMMIT'
+      ' rollback'
+      "# a\n/**/ /*** b ***/-- c\nCOMMIT"
+      '/*! COMMIT */'
+      '/*!50000 ROLLBACK */'
+      '/*!*/ COMMIT'
+      '/*!50000ROLLBACK*/'
+      '/*!80000 */ /* x */ COMMIT'
+      'ROLLBACK TO SAVEPOINT x'
+    ]
+      assert is_transaction_end(sql)
+
+  test 'tells no other', ->
+    statements :=
+      'SELECT 1'
+      'COMMITS'
+      'START REPLICA'
+      '--COMMIT'
+      '/* COMMIT'
+      'CREATE PROCEDURE p() BEGIN COMMIT; END'
+    assert not is_transaction_end(sql) for sql in statements

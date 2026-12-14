@@ -1,6 +1,7 @@
 # The database and its transactions.
 import closed_error, Connection, Options, Outcome, Result from './connection'
 import Row, Value from './row'
+import is_transaction_end from './sql'
 import row_values from './values'
 
 ## A connection to a MySQL server, as `MySQL.connect` gives one.
@@ -115,9 +116,17 @@ export class MySQL
 
     command := (sql: String) -> await @open_connection().command(sql)
 
+    # A statement that it is given, which may not be a COMMIT or a ROLLBACK, as the package keeps
+    # the transactions itself. The server prepares no other statement that begins or ends one
+    # explicitly.
+    run := (sql: String, parameters: Value[]) ->
+      if is_transaction_end(sql)
+        throw ValueError('a statement that ends a transaction, which transaction runs: ' + sql)
+      await @open_connection().run(sql, parameters)
+
     # What the statement changed, which is nothing for one that gives rows.
     outcome_of := (sql: String, parameters: Value[]): Promise<Outcome> ->
-      result := await @open_connection().run(sql, parameters)
+      result := await @run(sql, parameters)
       case result
         when Outcome then result
         when Result then { affected: 0, last_insert_id: 0 }
@@ -129,7 +138,7 @@ export class MySQL
       id
 
     rows_of := (sql: String, parameters: Value[]): Promise<Row[]> ->
-      result := await @open_connection().run(sql, parameters)
+      result := await @run(sql, parameters)
       case result
         when Outcome then []
         when Result
