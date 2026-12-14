@@ -345,11 +345,8 @@ export class Connection
 
 export closed_error := (): ValueError -> ValueError('the connection is closed')
 
-# Whether the SQL begins with SET, after blanks, as a word that no letter follows: that of a SET of
-# a session's variable.
-export is_set := (sql: String): Bool ->
-  rest := sql.trim_start().to_lower().without_prefix('set') else return false
-  rest.skip_while((char) -> char.is_letter()) == rest
+# Whether the SQL begins with SET, after blanks: that of a SET of a session's variable.
+export is_set := (sql: String): Bool -> /^\s*set\b/i.test(sql)
 
 no_way_to_send_password := ->
   IOError(
